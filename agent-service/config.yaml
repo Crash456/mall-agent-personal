@@ -1,0 +1,12 @@
+database_path: data/conversations.sqlite3
+
+model:
+  name: deepseek-flash
+  base_url: https://api.deepseek.com
+  max_tokens: 1024
+  max_turns: 5
+  timeout_seconds: 45
+  extra_body:
+    thinking:
+      type: disabled
+ 

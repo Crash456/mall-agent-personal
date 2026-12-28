@@ -1,0 +1,91 @@
+type ChatRequest = {
+  message: string;
+  conversation_id: string | null;
+  expected_message_count?: number;
+};
+
+export const chatStepLabels = {
+  search_products: "搜索商品",
+  get_product_inventory: "查询库存",
+  recommend: "最终推荐",
+  prepare_reply: "整理回复",
+} as const;
+
+export type ChatStep = keyof typeof chatStepLabels;
+
+type ChatResponse = { output: string; conversation_id: string; steps: ChatStep[] };
+
+export async function streamChat(
+  request: ChatRequest,
+  callbacks: {
+    onDelta: (text: string, replace: boolean) => void;
+    onStep: (step: ChatStep) => void;
+  },
+  signal: AbortSignal,
+): Promise<ChatResponse> {
+  const response = await fetch("/api/agent/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(typeof payload?.detail === "string" ? payload.detail : "发送失败，请重试。");
+  }
+  if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+    throw new Error("导购未返回回复流，请重试。");
+  }
+
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const steps: ChatStep[] = [];
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+
+      let boundary = /\r?\n\r?\n/.exec(buffer);
+      while (boundary) {
+        const lines = buffer.slice(0, boundary.index).split(/\r?\n/);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        boundary = /\r?\n\r?\n/.exec(buffer);
+
+        const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+        const data = lines.find((line) => line.startsWith("data:"))?.slice(5);
+        if (!event || !data) continue;
+
+        const payload = JSON.parse(data);
+        switch (event) {
+          case "delta":
+            if (typeof payload.text === "string") {
+              callbacks.onDelta(payload.text, payload.replace === true);
+            }
+            break;
+          case "step":
+            if (
+              typeof payload.name === "string" &&
+              Object.hasOwn(chatStepLabels, payload.name)
+            ) {
+              const step = payload.name as ChatStep;
+              steps.push(step);
+              callbacks.onStep(step);
+            }
+            break;
+          case "done":
+            if (typeof payload.output !== "string" || typeof payload.conversation_id !== "string") {
+              throw new Error("导购没有返回有效内容，请重试。");
+            }
+            return { output: payload.output, conversation_id: payload.conversation_id, steps };
+          case "error":
+            throw new Error(typeof payload.detail === "string" ? payload.detail : "导购回复中断，请重试。");
+        }
+      }
+    }
+    throw new Error("导购回复连接中断，请重试。");
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}

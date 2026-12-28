@@ -34,6 +34,14 @@ def test_filter_products() -> None:
     assert [product["sku"] for product in response.json()] == ["NB-XP14"]
 
 
+def test_search_products_by_sku_and_name() -> None:
+    for keyword in (" nb-xp14 ", "pro 14"):
+        response = client.get("/api/v1/products", params={"keyword": keyword})
+
+        assert response.status_code == 200
+        assert [product["sku"] for product in response.json()] == ["NB-XP14"]
+
+
 def test_get_product_not_found() -> None:
     response = client.get("/api/v1/products/UNKNOWN")
 

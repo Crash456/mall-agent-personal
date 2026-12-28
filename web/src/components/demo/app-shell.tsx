@@ -10,6 +10,7 @@ import {
   Boxes,
   ChevronDown,
   CircleUserRound,
+  MessageSquare,
   PanelLeft,
   Search,
   ShoppingBag,
@@ -25,6 +26,7 @@ import { DemoProvider, useDemo } from "./demo-context";
 
 const primaryNav = [
   { href: "/demo", label: "演示总览", icon: Boxes, exact: true },
+  { href: "/chat", label: "导购对话", icon: MessageSquare, exact: true },
   { href: "/demo/stage-1", label: "购物助理", icon: ShoppingBag },
   { href: "/demo/stage-2", label: "长期任务", icon: Waypoints },
   { href: "/demo/stage-3", label: "评估中心", icon: Activity },

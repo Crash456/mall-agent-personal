@@ -50,7 +50,7 @@ mall-agent/
 - Node.js 24（由 `.nvmrc` 指定）
 - Python 3.14（当前本地开发环境为 Conda 环境 `agent-camp`）
 - GNU Make
-- 可选：`OPENAI_API_KEY`，只有调用真实 Agent 对话接口时需要
+- 可选：`DEEPSEEK_API_KEY`，用于导购对话的模型调用
 
 ## 安装
 
@@ -74,6 +74,8 @@ npm --prefix web install
 cp agent-service/.env.example agent-service/.env
 ```
 
+在 `.env` 中填写 `DEEPSEEK_API_KEY`。模型名称、`base_url`、输出上限和超时在 `agent-service/config.yaml` 中配置，修改后重启 Agent 服务。
+
 ## 启动
 
 一条命令同时启动三个服务：
@@ -85,6 +87,7 @@ make dev
 打开以下地址：
 
 - 服务状态：<http://127.0.0.1:3000/status>
+- 多轮导购：<http://127.0.0.1:3000/chat>
 - AgentOS 演示：<http://127.0.0.1:3000/demo>
 - Agent API 文档：<http://127.0.0.1:8001/docs>
 - 商城 API 文档：<http://127.0.0.1:8002/docs>
@@ -132,7 +135,11 @@ npm run dev
 
 ## Agent 接口
 
-`POST /api/v1/chat` 会把用户消息交给 OpenAI Agent。Agent 可以调用商城服务查询商品和库存。
+`POST /api/v1/chat` 使用 OpenAI Agents SDK 调用 DeepSeek，并可通过模拟商城查询商品和库存。`message` 为当前问题。首次发送成功后返回 `conversation_id`，续聊时传回该 ID。
+
+`/chat` 的「历史对话」可以打开并继续已保存的会话。消息保存在 `agent-service/data/conversations.sqlite3`，服务重启后继续读取同一个文件。部署时如果会替换文件系统，把 `AGENT_DATABASE_PATH` 指向持久化磁盘。
+
+`/chat` 使用 SSE 边生成边显示。也可以直接用 `curl -N` 请求 Agent 服务的 `/api/v1/chat/stream`，请求体与 JSON 接口相同。
 
 ```bash
 curl -X POST http://127.0.0.1:8001/api/v1/chat \
@@ -140,4 +147,4 @@ curl -X POST http://127.0.0.1:8001/api/v1/chat \
   -d '{"message":"推荐一台一万元以内、适合开发和游戏的笔记本"}'
 ```
 
-未配置 `OPENAI_API_KEY` 时，健康检查仍然通过，但真实对话接口会返回 `503`，便于先完成本地环境验证。
+未配置 `DEEPSEEK_API_KEY` 时，健康检查仍然通过。提交导购问题时会收到 `503` 和配置提示。

@@ -23,8 +23,13 @@ def list_products(
     products = product_repository.list_all()
     if max_price is not None:
         products = [product for product in products if product.price <= max_price]
+    keyword = keyword.strip().casefold()
     if keyword:
-        products = [product for product in products if keyword in product.name]
+        products = [
+            product
+            for product in products
+            if keyword in product.name.casefold() or keyword in product.sku.casefold()
+        ]
     return products
 
 

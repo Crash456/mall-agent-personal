@@ -15,6 +15,7 @@ downloads/
 eggs/
 .eggs/
 lib/
+!/web/src/lib/
 lib64/
 parts/
 sdist/
@@ -60,6 +61,7 @@ cover/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal
+/agent-service/data/
 
 # Flask stuff:
 instance/
@@ -144,6 +146,7 @@ cython_debug/
 .idea
 
 # Node / Next.js
+!/web/src/lib/
 node_modules/
 .next/
 out/

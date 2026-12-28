@@ -141,7 +141,7 @@ export default async function StatusPage() {
           <p className={styles.lead}>
             {allReady
               ? modelNeedsSetup
-                ? "三个服务均已就绪。配置 OPENAI_API_KEY 后即可调用真实 Agent 对话。"
+                ? "三个服务均已就绪。配置 DEEPSEEK_API_KEY 后即可使用导购对话。"
                 : "三个服务均已就绪，可以打开业务页面或调用 Agent 接口。"
               : "请查看下方未通过的服务，并确认对应端口已经启动。"}
           </p>
@@ -183,8 +183,8 @@ export default async function StatusPage() {
             重新检查
           </a>
           {allReady ? (
-            <a className={styles.forward} href="/demo">
-              打开 AgentOS
+            <a className={styles.forward} href="/chat">
+              打开导购对话
             </a>
           ) : (
             <span className={styles.hint}>

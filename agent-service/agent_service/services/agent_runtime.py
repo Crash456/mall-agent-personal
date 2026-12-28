@@ -1,27 +1,133 @@
-from agents import Agent, Runner
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Literal
 
-from agent_service.core.config import get_settings
+from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner
+from agents.items import ToolCallItem, ToolCallOutputItem
+from openai import AsyncOpenAI
+from openai.types.responses import (
+    EasyInputMessageParam,
+    ResponseCreatedEvent,
+    ResponseFunctionToolCall,
+    ResponseTextDeltaEvent,
+)
+
+from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
+from agent_service.models.chat import ChatRequest
 from agent_service.tools.mall_tools import get_product_inventory, search_products
 
-INSTRUCTIONS = """
-你是“Mall Agent”电商购物助理。
-你的目标是帮助用户挑选商品，并在需要价格、库存或商品信息时调用商城工具。
-回复使用简体中文，先给结论，再给简短依据。
-商城数据是教学模拟数据，不要把它描述成真实库存或真实交易。
-不得声称已经付款或发货；当前系统只支持查询模拟商品与库存。
-""".strip()
+SHOPPING_PROMPT_PATH = SERVICE_DIR / "prompts" / "shopping-assistant.md"
 
 
-def build_agent() -> Agent:
-    settings = get_settings()
+@dataclass(frozen=True)
+class TextDelta:
+    text: str
+    replace: bool
+
+
+ToolName = Literal["search_products", "get_product_inventory"]
+ReplyStep = Literal["recommend", "prepare_reply"]
+
+
+@dataclass(frozen=True)
+class AgentStep:
+    name: ToolName | ReplyStep
+
+
+def has_search_results(output: object) -> bool:
+    if not isinstance(output, str):
+        return False
+    try:
+        products = json.loads(output)
+    except ValueError:
+        return False
+    return isinstance(products, list) and bool(products)
+
+
+def build_agent(config: ModelConfig, client: AsyncOpenAI) -> Agent:
     return Agent(
         name="Mall Agent",
-        instructions=INSTRUCTIONS,
-        model=settings.openai_model,
+        instructions=SHOPPING_PROMPT_PATH.read_text(encoding="utf-8").strip(),
+        model=OpenAIChatCompletionsModel(model=config.name, openai_client=client),
+        model_settings=ModelSettings(extra_body={**config.extra_body, "max_tokens": config.max_tokens}),
         tools=[search_products, get_product_inventory],
     )
 
 
-async def run_agent(message: str) -> str:
-    result = await Runner.run(build_agent(), message)
-    return str(result.final_output)
+def agent_input(request: ChatRequest) -> list[EasyInputMessageParam]:
+    messages: list[EasyInputMessageParam] = [
+        {"role": entry.role, "content": entry.content} for entry in request.history
+    ]
+    messages.append({"role": "user", "content": request.message})
+    return messages
+
+
+def model_client(settings: Settings) -> AsyncOpenAI:
+    return AsyncOpenAI(
+        api_key=settings.deepseek_api_key.get_secret_value().strip(),
+        base_url=str(settings.model.base_url),
+        timeout=settings.model.timeout_seconds,
+        max_retries=0,
+    )
+
+
+async def run_agent(request: ChatRequest, settings: Settings) -> str:
+    config = settings.model
+    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
+        result = await Runner.run(
+            build_agent(config, client),
+            input=list(agent_input(request)),
+            max_turns=config.max_turns,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        return str(result.final_output)
+
+
+async def stream_agent(
+    request: ChatRequest, settings: Settings
+) -> AsyncIterator[TextDelta | AgentStep | str]:
+    config = settings.model
+    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
+        result = Runner.run_streamed(
+            build_agent(config, client),
+            input=list(agent_input(request)),
+            max_turns=config.max_turns,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        replace = True
+        pending_tools: dict[str, ToolName] = {}
+        next_reply_step: ReplyStep | None = None
+        try:
+            async for event in result.stream_events():
+                if event.type == "run_item_stream_event":
+                    item = event.item
+                    call = item.raw_item
+                    if isinstance(item, ToolCallItem) and isinstance(call, ResponseFunctionToolCall):
+                        if call.name == "search_products" or call.name == "get_product_inventory":
+                            pending_tools[call.call_id] = call.name
+                            yield AgentStep(name=call.name)
+                    elif isinstance(item, ToolCallOutputItem) and isinstance(call, dict):
+                        tool_name = pending_tools.pop(call.get("call_id", ""), None)
+                        if tool_name == "search_products" and has_search_results(item.output):
+                            next_reply_step = "recommend"
+                        elif tool_name and next_reply_step is None:
+                            next_reply_step = "prepare_reply"
+                        if not pending_tools and next_reply_step:
+                            yield AgentStep(name=next_reply_step)
+                            next_reply_step = None
+                    continue
+                if event.type != "raw_response_event":
+                    continue
+                if isinstance(event.data, ResponseCreatedEvent):
+                    # A new completion can follow text emitted before a tool call.
+                    replace = True
+                elif isinstance(event.data, ResponseTextDeltaEvent) and event.data.delta:
+                    yield TextDelta(text=event.data.delta, replace=replace)
+                    replace = False
+        finally:
+            if not result.is_complete:
+                result.cancel()
+
+    yield result.final_output if isinstance(result.final_output, str) else ""

@@ -32,6 +32,7 @@ Use the default ports unless a task explicitly needs isolation:
 ## Architecture Boundaries
 
 - Keep model orchestration and Agent tools in `agent-service/`.
+- Keep Agent prompts as standalone files in `agent-service/prompts/`.
 - Keep commerce data and business API behavior in `mall-service/`.
 - The web app may call both services, but must not import Python code.
 - Agent tools call `mall-service` over HTTP so the system remains inspectable and independently runnable.

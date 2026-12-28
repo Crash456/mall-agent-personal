@@ -37,7 +37,9 @@ Browser
 
 - 使用 OpenAI Agents SDK 定义 Agent、指令和工具。
 - `GET /api/v1/health` 返回进程、SDK、模型和 Key 配置状态。
-- `POST /api/v1/chat` 执行一次 Agent Run。
+- `POST /api/v1/chat` 执行一次 Agent Run，成功后保存本轮消息。
+- `POST /api/v1/chat/stream` 流式执行同一流程，Next.js 将 SSE 正文逐段转发给 `/chat`。
+- `GET /api/v1/conversations` 和 `GET /api/v1/conversations/{conversation_id}` 查询 SQLite 中的对话。
 - 商品查询与库存查询通过 `mall-service` 的 HTTP API 完成。
 - 没有 API Key 时进程仍可启动，便于本地骨架与网络链路自检。
 
@@ -49,10 +51,10 @@ Browser
 
 ## 关键数据流
 
-1. 用户向 `agent-service` 提交自然语言消息。
+1. `/chat` 页面通过同源代理提交当前问题与会话 ID；`agent-service` 从 SQLite 读取最近 20 条历史，由 OpenAI Agents SDK 调用 DeepSeek。
 2. Agent 根据任务选择 `search_products` 或 `get_product_inventory` 工具。
 3. 工具向 `mall-service` 发起 HTTP 请求。
-4. Agent 使用工具结果生成最终回复。
+4. Agent 使用工具结果生成最终回复，服务将本轮问答写入 SQLite。
 5. `/status` 独立探测三个服务，不依赖 Agent Run 是否发生。
 
 ## 配置
@@ -65,8 +67,10 @@ Browser
 | `AGENT_SERVICE_URL` | web | `http://127.0.0.1:8001` |
 | `MALL_SERVICE_URL` | web | `http://127.0.0.1:8002` |
 | `AGENT_MALL_SERVICE_URL` | agent-service | `http://127.0.0.1:8002` |
-| `AGENT_OPENAI_MODEL` | agent-service | `gpt-5-mini` |
-| `OPENAI_API_KEY` | agent-service | 空 |
+| `AGENT_DATABASE_PATH` | agent-service | `data/conversations.sqlite3` |
+| `DEEPSEEK_API_KEY` | agent-service | 空 |
+
+模型名称、兼容 Chat Completions 的服务地址、输出上限、工具调用轮数与超时由 `agent-service/config.yaml` 提供。
 
 ## 设计边界
 
