@@ -15,6 +15,7 @@ python -m uvicorn mall_service.main:app --reload --port 8002 --app-dir mall-serv
 Web 和 `agent-service` 使用 `/api/v1` 下的 HTTP 接口。
 
 - `GET /api/v1/health`
+- `GET /api/v1/cart`（只读模拟购物车，供 Agent 推荐时参考）
 - `GET /api/v1/products?max_price=9000&keyword=星河`
 - `GET /api/v1/products/{sku}`
 - `GET /api/v1/orders/{order_id}`

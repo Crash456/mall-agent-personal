@@ -18,6 +18,7 @@ from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
 from agent_service.models.chat import ChatRequest, OrderPreview, ShoppingActivity, ShoppingTool
 from agent_service.tools.mall_tools import (
     ShoppingContext,
+    get_cart,
     get_product_inventory,
     prepare_order,
     search_products,
@@ -32,12 +33,13 @@ class TextDelta:
     replace: bool
 
 
+ToolStep = ShoppingTool | Literal["get_cart"]
 ReplyStep = Literal["recommend", "prepare_reply"]
 
 
 @dataclass(frozen=True)
 class AgentStep:
-    name: ShoppingTool | ReplyStep
+    name: ToolStep | ReplyStep
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,7 @@ def build_agent(config: ModelConfig, client: AsyncOpenAI) -> Agent[ShoppingConte
         instructions=SHOPPING_PROMPT_PATH.read_text(encoding="utf-8").strip(),
         model=OpenAIChatCompletionsModel(model=config.name, openai_client=client),
         model_settings=ModelSettings(extra_body={**config.extra_body, "max_tokens": config.max_tokens}),
-        tools=[search_products, get_product_inventory, prepare_order],
+        tools=[get_cart, search_products, get_product_inventory, prepare_order],
     )
 
 
@@ -115,7 +117,7 @@ async def stream_agent(
             run_config=RunConfig(tracing_disabled=True),
         )
         replace = True
-        pending_tools: dict[str, ShoppingTool] = {}
+        pending_tools: dict[str, ToolStep] = {}
         next_reply_step: ReplyStep | None = None
         try:
             async for event in result.stream_events():
@@ -123,14 +125,16 @@ async def stream_agent(
                     item = event.item
                     call = item.raw_item
                     if isinstance(item, ToolCallItem) and isinstance(call, ResponseFunctionToolCall):
-                        if call.name in ("search_products", "get_product_inventory", "prepare_order"):
+                        if call.name in (
+                            "get_cart", "search_products", "get_product_inventory", "prepare_order"
+                        ):
                             pending_tools[call.call_id] = call.name
                             yield AgentStep(name=call.name)
                     elif isinstance(item, ToolCallOutputItem) and isinstance(call, dict):
                         tool_name = pending_tools.pop(call.get("call_id", ""), None)
                         if tool_name == "search_products" and has_search_results(item.output):
                             next_reply_step = "recommend"
-                        elif tool_name and next_reply_step is None:
+                        elif tool_name and tool_name != "get_cart" and next_reply_step is None:
                             next_reply_step = "prepare_reply"
                         if not pending_tools and next_reply_step:
                             yield AgentStep(name=next_reply_step)

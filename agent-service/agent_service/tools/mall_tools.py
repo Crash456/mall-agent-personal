@@ -32,6 +32,16 @@ async def _get(path: str, params: dict[str, Any] | None = None) -> Any:
         return response.json()
 
 
+@function_tool
+async def get_cart() -> str:
+    """Read the mock shopping cart for preference clues before searching for recommendations."""
+    try:
+        cart = await _get("/api/v1/cart")
+    except (httpx.HTTPError, json.JSONDecodeError):
+        cart = {"error": "暂时无法读取模拟购物车。"}
+    return json.dumps(cart, ensure_ascii=False)
+
+
 @function_tool(strict_mode=False)
 async def search_products(
     context: RunContextWrapper[ShoppingContext], max_price: int | None = None, keyword: str = ""

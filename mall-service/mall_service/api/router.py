@@ -2,11 +2,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
 
+from mall_service.models.cart import Cart
 from mall_service.models.order import ConfirmOrder, Order
 from mall_service.models.product import Product
 from mall_service.repositories import product_repository
 from mall_service.repositories.order_repository import OrderError, order_repository
-from mall_service.services import catalog
+from mall_service.services import cart, catalog
 
 api_router = APIRouter()
 
@@ -18,6 +19,12 @@ def health_check() -> dict[str, str | int]:
         "service": "mall-service",
         "product_count": len(product_repository.list_all()),
     }
+
+
+@api_router.get("/cart", response_model=Cart, tags=["cart"])
+def get_cart() -> Cart:
+    """读取教学用模拟购物车。"""
+    return cart.get_cart()
 
 
 @api_router.get("/products", response_model=list[Product], tags=["products"])

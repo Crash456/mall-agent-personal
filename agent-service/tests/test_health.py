@@ -24,6 +24,7 @@ def test_agent_runtime_builds() -> None:
 
     assert agent.name == "Mall Agent"
     assert [tool.name for tool in agent.tools] == [
+        "get_cart",
         "search_products",
         "get_product_inventory",
         "prepare_order",

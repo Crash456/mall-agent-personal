@@ -7,6 +7,7 @@ type ChatRequest = {
 };
 
 export const chatStepLabels = {
+  get_cart: "查看模拟购物车",
   search_products: "搜索商品",
   get_product_inventory: "查询库存",
   prepare_order: "核对下单信息",
@@ -17,7 +18,7 @@ export const chatStepLabels = {
 export type ChatStep = keyof typeof chatStepLabels;
 
 export type ShoppingActivity = {
-  name: Exclude<ChatStep, "recommend" | "prepare_reply">;
+  name: Exclude<ChatStep, "get_cart" | "recommend" | "prepare_reply">;
   products: { sku: string; name: string; price: number; stock: number }[];
 };
 

@@ -26,6 +26,16 @@ def test_health_check() -> None:
     assert payload["product_count"] == 3
 
 
+def test_mock_cart_uses_catalog_product() -> None:
+    response = client.get("/api/v1/cart")
+    assert response.status_code == 200
+    product = client.get("/api/v1/products/NB-XP14").json()
+    assert response.json() == {
+        "mock": True,
+        "items": [{"sku": product["sku"], "name": product["name"], "quantity": 1}],
+    }
+
+
 def test_list_products() -> None:
     response = client.get("/api/v1/products")
 
