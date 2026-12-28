@@ -6,6 +6,7 @@ from mall_service.models.order import ConfirmOrder, Order
 from mall_service.models.product import Product
 from mall_service.repositories import product_repository
 from mall_service.repositories.order_repository import OrderError, order_repository
+from mall_service.services import catalog
 
 api_router = APIRouter()
 
@@ -24,32 +25,15 @@ def list_products(
     max_price: int | None = None,
     keyword: str = "",
 ) -> list[Product]:
-    products = product_repository.list_all()
-    if max_price is not None:
-        products = [product for product in products if product.price <= max_price]
-    keyword = keyword.strip().casefold()
-    if keyword:
-        products = [
-            product
-            for product in products
-            if keyword in product.name.casefold() or keyword in product.sku.casefold()
-        ]
-    quantities_ordered = order_repository().quantities_ordered()
-    return [with_available_stock(product, quantities_ordered) for product in products]
+    return catalog.search_products(max_price, keyword)
 
 
 @api_router.get("/products/{sku}", response_model=Product, tags=["products"])
 def get_product(sku: str) -> Product:
-    product = product_repository.get(sku)
+    product = catalog.get_product(sku)
     if product is None:
         raise HTTPException(status_code=404, detail="Product not found")
-    return with_available_stock(product, order_repository().quantities_ordered())
-
-
-def with_available_stock(product: Product, quantities_ordered: dict[str, int]) -> Product:
-    return product.model_copy(
-        update={"stock": max(0, product.stock - quantities_ordered.get(product.sku, 0))}
-    )
+    return product
 
 
 @api_router.put("/orders/{order_id}", response_model=Order, tags=["orders"])

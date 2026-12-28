@@ -45,9 +45,9 @@ Browser
 
 ### `mall-service`
 
-- 提供确定性的商品、库存数据。
-- 作为 Agent 的业务 Tool 后端，也可以被前端或其他服务直接调试。
-- 当前数据保存在进程内存中，不连接数据库。
+- `/api/v1` 提供模拟商品、库存和订单 HTTP API，供 Agent 和 Web 使用。
+- `/mcp/` 提供仅供本地 Demo 使用的 MCP Streamable HTTP 入口，由独立的 Python 客户端调用。
+- 商品目录来自内置模拟数据，订单存入 SQLite。HTTP 和 MCP 使用同一份订单数据计算可用库存。
 
 ## 关键数据流
 
