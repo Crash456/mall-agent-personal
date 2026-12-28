@@ -1,15 +1,42 @@
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, StringConstraints
 
 HISTORY_LIMIT = 20
+ShoppingTool = Literal["search_products", "get_product_inventory", "prepare_order"]
 
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class OrderPreview(BaseModel):
+    id: UUID
+    sku: str
+    name: str
+    quantity: int = Field(gt=0)
+    unit_price: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
+class ProductSnapshot(BaseModel):
+    sku: str
+    name: str
+    price: int = Field(ge=0)
+    stock: int = Field(ge=0)
+
+
+class ShoppingActivity(BaseModel):
+    name: ShoppingTool
+    products: list[ProductSnapshot]
 
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: MessageText = Field(max_length=16_000)
+    order_preview: OrderPreview | None = Field(default=None, exclude_if=lambda value: value is None)
+    shopping_activity: list[ShoppingActivity] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
 
 
 class ChatRequest(BaseModel):
@@ -22,12 +49,18 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     output: str
     conversation_id: str
+    order_preview: OrderPreview | None = Field(default=None, exclude_if=lambda value: value is None)
+    shopping_activity: list[ShoppingActivity] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
 
 
 class ConversationSummary(BaseModel):
     id: str
     title: str
     updated_at: str
+    message_count: int
+    last_message: str
 
 
 class ConversationDetail(ConversationSummary):

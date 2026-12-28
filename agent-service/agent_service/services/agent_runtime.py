@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner
@@ -15,8 +15,13 @@ from openai.types.responses import (
 )
 
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
-from agent_service.models.chat import ChatRequest
-from agent_service.tools.mall_tools import get_product_inventory, search_products
+from agent_service.models.chat import ChatRequest, OrderPreview, ShoppingActivity, ShoppingTool
+from agent_service.tools.mall_tools import (
+    ShoppingContext,
+    get_product_inventory,
+    prepare_order,
+    search_products,
+)
 
 SHOPPING_PROMPT_PATH = SERVICE_DIR / "prompts" / "shopping-assistant.md"
 
@@ -27,13 +32,19 @@ class TextDelta:
     replace: bool
 
 
-ToolName = Literal["search_products", "get_product_inventory"]
 ReplyStep = Literal["recommend", "prepare_reply"]
 
 
 @dataclass(frozen=True)
 class AgentStep:
-    name: ToolName | ReplyStep
+    name: ShoppingTool | ReplyStep
+
+
+@dataclass(frozen=True)
+class AgentReply:
+    output: str
+    order_preview: OrderPreview | None = None
+    shopping_activity: list[ShoppingActivity] = field(default_factory=list)
 
 
 def has_search_results(output: object) -> bool:
@@ -46,20 +57,23 @@ def has_search_results(output: object) -> bool:
     return isinstance(products, list) and bool(products)
 
 
-def build_agent(config: ModelConfig, client: AsyncOpenAI) -> Agent:
+def build_agent(config: ModelConfig, client: AsyncOpenAI) -> Agent[ShoppingContext]:
     return Agent(
         name="Mall Agent",
         instructions=SHOPPING_PROMPT_PATH.read_text(encoding="utf-8").strip(),
         model=OpenAIChatCompletionsModel(model=config.name, openai_client=client),
         model_settings=ModelSettings(extra_body={**config.extra_body, "max_tokens": config.max_tokens}),
-        tools=[search_products, get_product_inventory],
+        tools=[search_products, get_product_inventory, prepare_order],
     )
 
 
 def agent_input(request: ChatRequest) -> list[EasyInputMessageParam]:
-    messages: list[EasyInputMessageParam] = [
-        {"role": entry.role, "content": entry.content} for entry in request.history
-    ]
+    messages: list[EasyInputMessageParam] = []
+    for entry in request.history:
+        content = entry.content
+        if preview := entry.order_preview:
+            content += f"\n已展示确认卡：{preview.name}（{preview.sku}）× {preview.quantity}。"
+        messages.append({"role": entry.role, "content": content})
     messages.append({"role": "user", "content": request.message})
     return messages
 
@@ -73,31 +87,35 @@ def model_client(settings: Settings) -> AsyncOpenAI:
     )
 
 
-async def run_agent(request: ChatRequest, settings: Settings) -> str:
+async def run_agent(request: ChatRequest, settings: Settings) -> AgentReply:
     config = settings.model
+    context = ShoppingContext()
     async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
         result = await Runner.run(
             build_agent(config, client),
             input=list(agent_input(request)),
+            context=context,
             max_turns=config.max_turns,
             run_config=RunConfig(tracing_disabled=True),
         )
-        return str(result.final_output)
+        return AgentReply(str(result.final_output), context.order_preview, context.activity)
 
 
 async def stream_agent(
     request: ChatRequest, settings: Settings
-) -> AsyncIterator[TextDelta | AgentStep | str]:
+) -> AsyncIterator[TextDelta | AgentStep | AgentReply]:
     config = settings.model
+    context = ShoppingContext()
     async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
         result = Runner.run_streamed(
             build_agent(config, client),
             input=list(agent_input(request)),
+            context=context,
             max_turns=config.max_turns,
             run_config=RunConfig(tracing_disabled=True),
         )
         replace = True
-        pending_tools: dict[str, ToolName] = {}
+        pending_tools: dict[str, ShoppingTool] = {}
         next_reply_step: ReplyStep | None = None
         try:
             async for event in result.stream_events():
@@ -105,7 +123,7 @@ async def stream_agent(
                     item = event.item
                     call = item.raw_item
                     if isinstance(item, ToolCallItem) and isinstance(call, ResponseFunctionToolCall):
-                        if call.name == "search_products" or call.name == "get_product_inventory":
+                        if call.name in ("search_products", "get_product_inventory", "prepare_order"):
                             pending_tools[call.call_id] = call.name
                             yield AgentStep(name=call.name)
                     elif isinstance(item, ToolCallOutputItem) and isinstance(call, dict):
@@ -130,4 +148,5 @@ async def stream_agent(
             if not result.is_complete:
                 result.cancel()
 
-    yield result.final_output if isinstance(result.final_output, str) else ""
+    output = result.final_output if isinstance(result.final_output, str) else ""
+    yield AgentReply(output, context.order_preview, context.activity)

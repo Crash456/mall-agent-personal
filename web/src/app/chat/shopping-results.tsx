@@ -1,0 +1,141 @@
+import { ArrowUpRight, Database, LayoutList, ShoppingBag } from "lucide-react";
+
+import { ProductVisual } from "@/components/demo/product-visual";
+import { Button } from "@/components/ui/button";
+import { formatCny, type OrderPreview } from "@/lib/orders";
+import { cn } from "@/lib/utils";
+
+import { chatStepLabels, type ShoppingActivity } from "./chat-stream";
+
+export function ShoppingResults({ activity, preview, busy, visible, onPrompt }: {
+  activity?: ShoppingActivity[];
+  preview?: OrderPreview;
+  busy: boolean;
+  visible: boolean;
+  onPrompt: (prompt: string) => void;
+}) {
+  const latest = activity?.at(-1);
+  const products = latest?.products ?? [];
+
+  return (
+    <aside
+      id="chat-results"
+      aria-labelledby="chat-results-heading"
+      className={cn(
+        "min-h-0 min-w-0 flex-col border-[var(--line)] bg-[var(--paper)] lg:flex lg:border-l",
+        visible ? "flex" : "hidden",
+      )}
+    >
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-5 xl:px-6">
+        <div>
+          <h2 id="chat-results-heading" className="text-sm font-semibold">实时选品</h2>
+          <p className="mt-1 text-xs text-[var(--muted-foreground)]">显示当前对话最近查到的商品</p>
+        </div>
+        <span className="grid size-9 place-items-center rounded-xl border bg-[var(--surface)] text-[var(--violet-strong)]">
+          <LayoutList className="size-4" aria-hidden="true" />
+        </span>
+      </div>
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 xl:px-6">
+        <section aria-labelledby="chat-products-heading">
+          <div className="mb-3 flex items-start justify-between gap-2">
+            <div>
+              <h3 id="chat-products-heading" className="text-sm font-semibold">
+                {latest?.name === "get_product_inventory" ? "库存查询结果" : "符合条件的商品"}
+              </h3>
+              <p className="mt-1 text-xs text-[var(--muted-foreground)]">来自 mall-service · 模拟价格与库存</p>
+            </div>
+            {latest && (
+              <span className="shrink-0 rounded-full bg-[var(--violet-wash)] px-2 py-1 text-xs font-medium text-[var(--violet-strong)]">
+                {products.length} 款
+              </span>
+            )}
+          </div>
+          {latest ? (
+            products.length ? (
+              <ul className="space-y-3">
+                {products.map((product) => (
+                  <li key={product.sku} className="rounded-xl border bg-[var(--surface)] shadow-sm">
+                    <div className="flex items-center gap-3 p-3">
+                      <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
+                      <div className="min-w-0 flex-1">
+                        <p className="break-words text-sm font-semibold">{product.name}</p>
+                        <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <p className="text-sm font-semibold tabular-nums">{formatCny(product.price)}</p>
+                          <p className="text-[11px] text-[var(--muted-foreground)]">{product.sku}</p>
+                        </div>
+                        <p className={cn("mt-1 text-xs font-medium", product.stock > 0
+                          ? "text-[var(--success)]" : "text-[var(--warning)]")}>
+                          模拟库存 {product.stock} 件
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-1 border-t px-2 py-2">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => onPrompt(`帮我再查一下 ${product.name}（${product.sku}）的库存`)}
+                      >
+                        查库存 <ArrowUpRight aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={busy || product.stock === 0}
+                        onClick={() => onPrompt(`我想买 1 台 ${product.name}（${product.sku}）`)}
+                      >
+                        <ShoppingBag aria-hidden="true" /> 准备下单
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="rounded-xl border border-dashed px-3 py-4 text-xs leading-5 text-[var(--muted-foreground)]">
+                没有符合条件的商品。可以调整预算或试试其他关键词。
+              </p>
+            )
+          ) : preview ? (
+            <div className="flex items-center gap-3 rounded-xl border bg-[var(--surface)] p-3">
+              <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
+              <div className="min-w-0">
+                <p className="break-words text-sm font-semibold">{preview.name}</p>
+                <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+                  确认卡 · {preview.sku} · {formatCny(preview.unit_price)}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <p className="rounded-xl border border-dashed px-3 py-4 text-xs leading-5 text-[var(--muted-foreground)]">
+              发起商品或库存查询后，结果会显示在这里。
+            </p>
+          )}
+        </section>
+
+        <section aria-labelledby="chat-activity-heading">
+          <h3 id="chat-activity-heading" className="mb-3 text-sm font-semibold">最近业务调用</h3>
+          {activity?.length ? (
+            <ul className="space-y-2">
+              {activity.slice().reverse().map((entry, index) => (
+                <li key={index} className="flex items-start gap-2.5 rounded-xl border bg-[var(--surface)] px-3 py-2.5">
+                  <Database className="mt-0.5 size-4 shrink-0 text-[var(--blue)]" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium">{chatStepLabels[entry.name]}</p>
+                    <p className="mt-1 text-xs leading-5 text-[var(--muted-foreground)]">
+                      {entry.name === "search_products"
+                        ? `找到 ${entry.products.length} 款商品`
+                        : entry.products[0]?.name}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-xs text-[var(--muted-foreground)]">暂无业务调用记录</p>
+          )}
+        </section>
+      </div>
+    </aside>
+  );
+}

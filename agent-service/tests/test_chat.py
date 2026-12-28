@@ -1,4 +1,5 @@
 import json
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -6,8 +7,14 @@ from pydantic import SecretStr
 from agent_service.api import router
 from agent_service.core.config import Settings
 from agent_service.main import app
-from agent_service.models.chat import ChatMessage, ChatRequest
-from agent_service.services.agent_runtime import AgentStep, TextDelta
+from agent_service.models.chat import (
+    ChatMessage,
+    ChatRequest,
+    OrderPreview,
+    ProductSnapshot,
+    ShoppingActivity,
+)
+from agent_service.services.agent_runtime import AgentReply, AgentStep, TextDelta
 from agent_service.services.conversation_repository import get_conversation_repository
 
 client = TestClient(app)
@@ -35,7 +42,7 @@ def configure_chat(monkeypatch, tmp_path) -> None:
 
 
 def test_chat_passes_follow_up_and_history_to_agent(monkeypatch, tmp_path) -> None:
-    async def run_agent(request: ChatRequest, settings: Settings) -> str:
+    async def run_agent(request: ChatRequest, settings: Settings) -> AgentReply:
         assert request.model_dump() == {
             "history": [
                 {"role": "user", "content": "9000 元以内的笔记本"},
@@ -45,7 +52,7 @@ def test_chat_passes_follow_up_and_history_to_agent(monkeypatch, tmp_path) -> No
             "conversation_id": None,
             "expected_message_count": None,
         }
-        return "模拟库存为 28 件。"
+        return AgentReply("模拟库存为 28 件。")
 
     configure_chat(monkeypatch, tmp_path)
     monkeypatch.setattr(router, "run_agent", run_agent)
@@ -88,9 +95,9 @@ def test_reopens_and_continues_persisted_conversation(monkeypatch, tmp_path) -> 
     configure_chat(monkeypatch, tmp_path)
     contexts: list[list[ChatMessage]] = []
 
-    async def run_agent(request: ChatRequest, _settings: Settings) -> str:
+    async def run_agent(request: ChatRequest, _settings: Settings) -> AgentReply:
         contexts.append(request.history)
-        return f"模拟回复：{request.message}"
+        return AgentReply(f"模拟回复：{request.message}")
 
     monkeypatch.setattr(router, "run_agent", run_agent)
     previous = [
@@ -112,6 +119,8 @@ def test_reopens_and_continues_persisted_conversation(monkeypatch, tmp_path) -> 
         summary = restarted.get("/api/v1/conversations").json()[1]
         assert summary["id"] == conversation_id
         assert summary["title"] == "历史消息 0"
+        assert summary["message_count"] == 22
+        assert summary["last_message"] == "模拟回复：找笔记本"
         detail = restarted.get(detail_url).json()
         assert detail["messages"] == [
             *previous,
@@ -184,7 +193,7 @@ def test_failed_or_concurrent_turn_does_not_replace_history(monkeypatch, tmp_pat
         ],
     )
 
-    async def append_in_other_request(_request: ChatRequest, _settings: Settings) -> str:
+    async def append_in_other_request(_request: ChatRequest, _settings: Settings) -> AgentReply:
         repository.save_messages(
             conversation_id,
             2,
@@ -193,7 +202,7 @@ def test_failed_or_concurrent_turn_does_not_replace_history(monkeypatch, tmp_pat
                 ChatMessage(role="assistant", content="已写入"),
             ],
         )
-        return "过时的回复"
+        return AgentReply("过时的回复")
 
     monkeypatch.setattr(router, "run_agent", append_in_other_request)
     response = client.post(
@@ -211,6 +220,10 @@ def test_failed_or_concurrent_turn_does_not_replace_history(monkeypatch, tmp_pat
 
 def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_path) -> None:
     configure_chat(monkeypatch, tmp_path)
+    activity = ShoppingActivity(
+        name="search_products",
+        products=[ProductSnapshot(sku="NB-XP14", name="星河 Pro 14", price=8699, stock=28)],
+    )
 
     async def stream_agent(request: ChatRequest, _settings: Settings):
         assert request.message == "想买笔记本"
@@ -220,7 +233,7 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
         yield AgentStep(name="recommend")
         yield TextDelta(text="星河 Pro 14。\n", replace=True)
         yield TextDelta(text="模拟价格 8699 元。", replace=False)
-        yield "星河 Pro 14。\n模拟价格 8699 元。"
+        yield AgentReply("星河 Pro 14。\n模拟价格 8699 元。", shopping_activity=[activity])
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
     response = client.post("/api/v1/chat/stream", json={"message": "想买笔记本"})
@@ -238,10 +251,16 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
     event, reply = events[-1]
     assert event == "done"
     assert reply["output"] == "星河 Pro 14。\n模拟价格 8699 元。"
+    assert reply["shopping_activity"] == [activity.model_dump()]
+    get_conversation_repository.cache_clear()
     detail = client.get(f"/api/v1/conversations/{reply['conversation_id']}").json()
     assert detail["messages"] == [
         {"role": "user", "content": "想买笔记本"},
-        {"role": "assistant", "content": reply["output"]},
+        {
+            "role": "assistant",
+            "content": reply["output"],
+            "shopping_activity": reply["shopping_activity"],
+        },
     ]
 
 
@@ -261,3 +280,24 @@ def test_stream_error_after_delta_does_not_persist_an_incomplete_turn(monkeypatc
         ("error", {"detail": "导购响应超时，请重试。", "status": 504}),
     ]
     assert client.get("/api/v1/conversations").json() == []
+
+
+def test_order_card_is_persisted_with_streamed_reply(monkeypatch, tmp_path) -> None:
+    configure_chat(monkeypatch, tmp_path)
+    preview = OrderPreview(
+        id=uuid4(), sku="NB-XP14", name="星河 Pro 14", quantity=2, unit_price=8699, total=17398
+    )
+
+    async def stream_agent(_request: ChatRequest, _settings: Settings):
+        yield AgentStep(name="prepare_order")
+        yield AgentReply("请核对确认卡。", preview)
+
+    monkeypatch.setattr(router, "stream_agent", stream_agent)
+    response = client.post("/api/v1/chat/stream", json={"message": "买两台星河 Pro 14"})
+    event, reply = read_events(response.text)[-1]
+    assert event == "done"
+    assert reply["order_preview"] == preview.model_dump(mode="json")
+
+    get_conversation_repository.cache_clear()
+    detail = client.get(f"/api/v1/conversations/{reply['conversation_id']}").json()
+    assert detail["messages"][-1]["order_preview"] == reply["order_preview"]

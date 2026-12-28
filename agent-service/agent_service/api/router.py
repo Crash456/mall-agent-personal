@@ -19,7 +19,13 @@ from agent_service.models.chat import (
     ConversationDetail,
     ConversationSummary,
 )
-from agent_service.services.agent_runtime import AgentStep, TextDelta, run_agent, stream_agent
+from agent_service.services.agent_runtime import (
+    AgentReply,
+    AgentStep,
+    TextDelta,
+    run_agent,
+    stream_agent,
+)
 from agent_service.services.conversation_repository import (
     ConversationConflictError,
     ConversationRepository,
@@ -74,7 +80,7 @@ async def prepare_chat(request: ChatRequest) -> tuple[ConversationRepository, li
         )
 
     repository = await run_in_threadpool(conversation_repository)
-    history = request.history
+    history = [ChatMessage(role=entry.role, content=entry.content) for entry in request.history]
     if request.conversation_id is not None:
         saved = await run_in_threadpool(require_conversation, repository, request.conversation_id)
         history = saved.messages
@@ -102,9 +108,20 @@ def chat_errors() -> Iterator[None]:
 
 
 async def save_reply(
-    repository: ConversationRepository, request: ChatRequest, history: list[ChatMessage], output: str
+    repository: ConversationRepository,
+    request: ChatRequest,
+    history: list[ChatMessage],
+    result: AgentReply,
 ) -> ChatResponse:
-    reply = ChatMessage(role="assistant", content=output)
+    output = result.output
+    if result.order_preview and not output.strip():
+        output = "请核对商品和金额，再点击「确认下单」。"
+    reply = ChatMessage(
+        role="assistant",
+        content=output,
+        order_preview=result.order_preview,
+        shopping_activity=result.shopping_activity,
+    )
     turn = [ChatMessage(role="user", content=request.message), reply]
     conversation_id = await run_in_threadpool(
         repository.save_messages,
@@ -112,7 +129,12 @@ async def save_reply(
         len(history) if request.conversation_id is not None else 0,
         turn if request.conversation_id is not None else [*history, *turn],
     )
-    return ChatResponse(output=reply.content, conversation_id=conversation_id)
+    return ChatResponse(
+        output=reply.content,
+        conversation_id=conversation_id,
+        order_preview=reply.order_preview,
+        shopping_activity=reply.shopping_activity,
+    )
 
 
 @api_router.post("/chat", response_model=ChatResponse, tags=["agent"])
@@ -125,7 +147,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
         return await save_reply(repository, request, history, output)
 
 
-def sse_event(event: str, data: dict[str, str | bool | int]) -> str:
+def sse_event(event: str, data: dict[str, object]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
@@ -143,7 +165,7 @@ async def chat_events(
                         yield sse_event("step", {"name": event.name})
                     else:
                         reply = await save_reply(repository, request, history, event)
-                        yield sse_event("done", reply.model_dump())
+                        yield sse_event("done", reply.model_dump(mode="json"))
     except HTTPException as exc:
         yield sse_event("error", {"detail": exc.detail, "status": exc.status_code})
     except Exception:

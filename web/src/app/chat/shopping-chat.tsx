@@ -1,18 +1,44 @@
 "use client";
 
-import { ArrowRight, Bot, ChevronRight, LoaderCircle, MessageSquare, Plus, Send } from "lucide-react";
+import {
+  ArrowRight, ArrowUpRight, ChevronRight, History, LayoutList, LoaderCircle,
+  MessageSquare, Plus, Send, ShoppingBag, Sparkles, UserRound,
+} from "lucide-react";
+import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import type { OrderPreview } from "@/lib/orders";
 import { cn } from "@/lib/utils";
 
 import { ChatMarkdown } from "./chat-markdown";
-import { chatStepLabels, streamChat, type ChatStep } from "./chat-stream";
+import { chatStepLabels, streamChat, type ChatStep, type ShoppingActivity } from "./chat-stream";
+import { OrderConfirmation } from "./order-confirmation";
+import { ShoppingResults } from "./shopping-results";
 
-type ChatMessage = { role: "user" | "assistant"; content: string; steps?: ChatStep[] };
+type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+  steps?: ChatStep[];
+  order_preview?: OrderPreview;
+  shopping_activity?: ShoppingActivity[];
+};
 
-type ConversationSummary = { id: string; title: string; updated_at: string };
+type ConversationSummary = {
+  id: string;
+  title: string;
+  updated_at: string;
+  last_message?: string;
+  message_count?: number;
+};
 type ConversationDetail = ConversationSummary & { messages: ChatMessage[] };
+
+const panes = [
+  { key: "history", label: "对话记录", icon: History },
+  { key: "messages", label: "导购对话", icon: MessageSquare },
+  { key: "results", label: "实时选品", icon: LayoutList },
+] as const;
 
 const conversationDate = new Intl.DateTimeFormat("zh-CN", {
   month: "short",
@@ -25,6 +51,7 @@ const suggestions = [
   "帮我找一台 9000 元以内的笔记本",
   "星河 Pro 14 还有库存吗？",
   "对比星河 Pro 14 和极光 Studio 16 的价格",
+  "我想买 1 台星河 Pro 14",
 ];
 
 async function fetchChatJson<T>(path: string, errorMessage: string, init?: RequestInit): Promise<T> {
@@ -36,11 +63,12 @@ async function fetchChatJson<T>(path: string, errorMessage: string, init?: Reque
   return payload as T;
 }
 
-export function ShoppingChat() {
+export function ShoppingChat({ initialConversationId }: { initialConversationId: string | null }) {
+  const [pane, setPane] = useState<(typeof panes)[number]["key"]>("messages");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
-  const [openingId, setOpeningId] = useState<string | null>(null);
+  const [openingId, setOpeningId] = useState(initialConversationId);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
@@ -57,7 +85,7 @@ export function ShoppingChat() {
     if (transcript.current) {
       transcript.current.scrollTop = transcript.current.scrollHeight;
     }
-  }, [messages, pending, streamedReply, streamedSteps]);
+  }, [messages, pending, streamedReply, streamedSteps, pane]);
 
   useEffect(() => () => activeStream.current?.abort(), []);
 
@@ -80,23 +108,46 @@ export function ShoppingChat() {
 
   const busy = Boolean(pending || openingId);
 
-  async function openConversation(id: string) {
-    if (busy) return;
-    setOpeningId(id);
+  useEffect(() => {
+    if (!openingId) return;
+    const controller = new AbortController();
     setError("");
-    try {
-      const conversation = await fetchChatJson<ConversationDetail>(
-        "/conversations/" + encodeURIComponent(id),
-        "无法打开这条对话，请重试。",
-      );
+    fetchChatJson<ConversationDetail>(
+      "/conversations/" + encodeURIComponent(openingId),
+      "无法打开这条对话，请重试。",
+      { signal: controller.signal },
+    ).then((conversation) => {
+      if (controller.signal.aborted) return;
       setConversationId(conversation.id);
       setMessages(conversation.messages);
-      if (conversationId !== id) setDraft("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "无法打开这条对话，请重试。");
-    } finally {
+      if (conversationId !== openingId) setDraft("");
       setOpeningId(null);
-    }
+    }).catch((err) => {
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : "无法打开这条对话，请重试。");
+        setOpeningId(null);
+      }
+    });
+    return () => controller.abort();
+  }, [openingId, conversationId]);
+
+  function focusComposer() {
+    setPane("messages");
+    requestAnimationFrame(() => textarea.current?.focus());
+  }
+
+  function newChat() {
+    setConversationId(null);
+    setMessages([]);
+    setDraft("");
+    setError("");
+    focusComposer();
+  }
+
+  function usePrompt(prompt: string) {
+    setDraft(prompt);
+    setError("");
+    focusComposer();
   }
 
   async function send(event: FormEvent<HTMLFormElement>) {
@@ -129,7 +180,13 @@ export function ShoppingChat() {
       setMessages((previous) => [
         ...previous,
         { role: "user", content: message },
-        { role: "assistant", content: payload.output, steps: payload.steps },
+        {
+          role: "assistant",
+          content: payload.output,
+          steps: payload.steps,
+          order_preview: payload.order_preview,
+          shopping_activity: payload.shopping_activity,
+        },
       ]);
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -153,82 +210,149 @@ export function ShoppingChat() {
           : []),
       ]
     : messages;
+  const latestShoppingMessage = messages.findLast((message) =>
+    message.shopping_activity?.length || message.order_preview,
+  );
 
   return (
-    <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 pb-5 pt-7 sm:px-8 sm:pb-8 sm:pt-10">
-      <div className="mb-4 flex items-center justify-between gap-4 sm:mb-5">
-        <h1 className="text-2xl font-semibold tracking-tight sm:text-[28px]">导购对话</h1>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={busy || (!conversationId && !draft && !error)}
-          onClick={() => {
-            setConversationId(null);
-            setMessages([]);
-            setDraft("");
-            setError("");
-            textarea.current?.focus();
-          }}
-        >
-          <Plus aria-hidden="true" /> 新对话
-        </Button>
-      </div>
+    <div className="flex h-dvh min-h-0 flex-col bg-[var(--surface)]">
+      <header className="flex min-h-16 shrink-0 items-center justify-between gap-3 border-b px-3.5 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-[var(--ink)] text-white">
+            <ShoppingBag className="size-[18px]" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h1 className="whitespace-nowrap text-sm font-semibold sm:text-base">AgentOS 导购台</h1>
+            <p className="mt-0.5 hidden text-xs text-[var(--muted-foreground)] sm:block">多轮对话 · 实时业务查询</p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-4">
+          <div className="hidden sm:block"><Badge variant="warning">教学模拟商城</Badge></div>
+          <Link
+            href="/demo"
+            className="inline-flex items-center gap-1 rounded-md px-1 py-2 text-xs font-medium text-[var(--muted-foreground)] hover:text-[var(--violet-strong)]"
+          >
+            <span className="sm:hidden">演示</span>
+            <span className="hidden sm:inline">教学演示</span>
+            <ArrowUpRight className="size-3" aria-hidden="true" />
+          </Link>
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={newChat}>
+            <Plus aria-hidden="true" /> 新对话
+          </Button>
+        </div>
+      </header>
 
-      <div className="grid flex-1 gap-4 md:grid-cols-[14rem_minmax(0,1fr)] md:gap-5">
-        <aside className="panel min-w-0 self-start px-3 py-3" aria-labelledby="chat-history-heading">
-          <h2 id="chat-history-heading" className="px-2 py-1 text-sm font-semibold">
-            历史对话
-          </h2>
-          {historyError && (
-            <div className="px-2 py-2 text-xs text-[var(--danger)]">
-              <p role="status">{historyError}</p>
-              <button
-                type="button"
-                onClick={() => setHistoryRevision((revision) => revision + 1)}
-                className="mt-1 font-medium underline underline-offset-2"
-              >
-                重试
-              </button>
+      <nav aria-label="导购台视图" className="grid shrink-0 grid-cols-3 gap-1 border-b px-3 py-2 lg:hidden">
+        {panes.map(({ key, icon: Icon, label }) => (
+          <Button
+            key={key}
+            type="button"
+            size="sm"
+            variant={pane === key ? "soft" : "ghost"}
+            aria-pressed={pane === key}
+            aria-controls={`chat-${key}`}
+            onClick={() => setPane(key)}
+          >
+            <Icon aria-hidden="true" /> {label}
+          </Button>
+        ))}
+      </nav>
+
+      <main className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[13.5rem_minmax(0,1fr)_18.75rem] xl:grid-cols-[16rem_minmax(0,1fr)_21rem] 2xl:grid-cols-[18rem_minmax(0,1fr)_24rem]">
+        <aside
+          id="chat-history"
+          aria-labelledby="chat-history-heading"
+          className={cn(
+            "min-h-0 min-w-0 flex-col bg-[var(--paper)] lg:flex lg:border-r",
+            pane === "history" ? "flex" : "hidden",
+          )}
+        >
+          <div className="shrink-0 border-b px-4 py-5 xl:px-5">
+            <div className="flex items-center gap-2">
+              <h2 id="chat-history-heading" className="text-sm font-semibold">对话记录</h2>
+              {conversations.length > 0 && (
+                <span className="rounded-full border bg-[var(--surface)] px-1.5 text-[11px] text-[var(--muted-foreground)]">
+                  {conversations.length}
+                </span>
+              )}
             </div>
-          )}
-          {conversations.length === 0 && !historyError && (
-            <p role="status" className="px-2 py-2 text-xs text-[var(--muted-foreground)]">
-              {historyLoading ? "正在加载…" : "暂无历史对话"}
-            </p>
-          )}
-          {conversations.length > 0 && (
-            <ul className="max-h-40 space-y-1 overflow-y-auto md:max-h-[calc(100dvh-15rem)]">
-              {conversations.map((conversation) => (
-                <li key={conversation.id}>
-                  <button
-                    type="button"
-                    title={conversation.title}
-                    aria-current={conversationId === conversation.id ? "true" : undefined}
-                    disabled={busy}
-                    onClick={() => void openConversation(conversation.id)}
-                    className={cn(
-                      "flex w-full items-start gap-2 rounded-lg px-2 py-2 text-left hover:bg-[var(--violet-wash)]",
-                      "disabled:cursor-wait",
-                      conversationId === conversation.id && "bg-[var(--violet-wash)]",
-                    )}
-                  >
-                    <MessageSquare className="mt-0.5 size-4 shrink-0 text-[var(--violet-strong)]" aria-hidden="true" />
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm">{conversation.title}</span>
-                      <time dateTime={conversation.updated_at} className="block text-xs text-[var(--muted-foreground)]">
-                        {conversationDate.format(new Date(conversation.updated_at))}
-                      </time>
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+            <p className="mt-1 text-xs text-[var(--muted-foreground)]">自动保存，可随时继续</p>
+            <Button type="button" variant="soft" disabled={busy} onClick={newChat} className="mt-4 w-full border border-[var(--violet-line)]">
+              <Plus aria-hidden="true" /> 新建对话
+            </Button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+            {historyError && (
+              <div className="px-2 py-2 text-xs text-[var(--danger)]">
+                <p role="status">{historyError}</p>
+                <button
+                  type="button"
+                  onClick={() => setHistoryRevision((revision) => revision + 1)}
+                  className="mt-1 font-medium underline underline-offset-2"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+            {conversations.length === 0 && !historyError && (
+              <p role="status" className="px-2 py-3 text-xs text-[var(--muted-foreground)]">
+                {historyLoading ? "正在加载…" : "暂无历史对话"}
+              </p>
+            )}
+            {conversations.length > 0 && (
+              <ul className="space-y-1.5">
+                {conversations.map((conversation) => (
+                  <li key={conversation.id}>
+                    <button
+                      type="button"
+                      title={conversation.title}
+                      aria-current={conversationId === conversation.id ? "true" : undefined}
+                      disabled={busy}
+                      onClick={() => {
+                        setPane("messages");
+                        setOpeningId(conversation.id);
+                      }}
+                      className={cn(
+                        "relative flex w-full items-start gap-2.5 overflow-hidden rounded-xl border border-transparent px-2.5 py-3 text-left hover:bg-[var(--surface)] disabled:cursor-wait",
+                        conversationId === conversation.id &&
+                          "border-[var(--violet-line)] bg-[var(--surface)] shadow-sm before:absolute before:inset-y-3 before:left-0 before:w-0.5 before:rounded-r before:bg-[var(--violet)]",
+                      )}
+                    >
+                      <span className={cn(
+                        "grid size-7 shrink-0 place-items-center rounded-lg bg-[var(--surface-subtle)] text-[var(--muted-foreground)]",
+                        conversationId === conversation.id && "bg-[var(--violet-wash)] text-[var(--violet-strong)]",
+                      )}>
+                        <MessageSquare className="size-3.5" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] font-medium">{conversation.title}</span>
+                        {conversation.last_message && (
+                          <span className="mt-1 line-clamp-2 break-words text-xs leading-5 text-[var(--muted-foreground)]">
+                            {conversation.last_message.replace(/[*#`]/g, "")}
+                          </span>
+                        )}
+                        <span className="mt-1.5 flex flex-wrap justify-between gap-x-2 text-[11px] text-[var(--muted-foreground)]">
+                          <time dateTime={conversation.updated_at}>
+                            {conversationDate.format(new Date(conversation.updated_at))}
+                          </time>
+                          {conversation.message_count !== undefined && <span>{conversation.message_count} 条消息</span>}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </aside>
 
-        <section className="panel flex min-h-[440px] min-w-0 flex-col overflow-hidden" aria-label="购物助理对话">
+        <section
+          id="chat-messages"
+          aria-label="购物助理对话"
+          className={cn("min-h-0 min-w-0 flex-col lg:flex", pane === "messages" ? "flex" : "hidden")}
+        >
           <div
-            className="flex max-h-[max(23rem,calc(100dvh-18rem))] min-h-[320px] flex-1 flex-col overflow-y-auto"
+            className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
             ref={transcript}
           >
             {openingId && (
@@ -237,26 +361,22 @@ export function ShoppingChat() {
               </p>
             )}
             {visibleMessages.length === 0 && !openingId && (
-              <div className="m-auto w-full max-w-xl px-5 py-8 sm:px-8">
-                <span className="mb-4 grid size-11 place-items-center rounded-[13px] bg-[var(--violet-wash)] text-[var(--violet-strong)]">
-                  <Bot className="size-5" aria-hidden="true" />
+              <div className="m-auto w-full max-w-[42rem] px-5 py-8 sm:px-8">
+                <span className="mb-4 grid size-11 place-items-center rounded-[13px] bg-[var(--violet)] text-white">
+                  <Sparkles className="size-5" aria-hidden="true" />
                 </span>
-                <h2 className="text-xl font-semibold tracking-tight">想买什么？</h2>
+                <h2 className="text-2xl font-semibold tracking-tight sm:text-[28px]">想买什么？</h2>
                 <p className="mt-2 text-sm leading-6 text-[var(--muted-foreground)]">
                   告诉我你的预算和用途，我可以帮你挑选笔记本、比较价格和查询库存。
                 </p>
-                <ul className="mt-5 space-y-2">
+                <ul className="mt-5 grid gap-2.5 sm:grid-cols-2">
                   {suggestions.map((suggestion) => (
                     <li key={suggestion}>
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => {
-                          setDraft(suggestion);
-                          setError("");
-                          textarea.current?.focus();
-                        }}
-                        className="flex w-full items-center justify-between gap-3 rounded-lg border bg-white px-3 py-2.5 text-left text-[13px] transition-colors hover:border-[var(--violet-line)] hover:bg-[var(--violet-wash)]"
+                        onClick={() => usePrompt(suggestion)}
+                        className="flex h-full min-h-12 w-full items-center justify-between gap-3 rounded-xl border bg-white px-3 py-2.5 text-left text-[13px] transition-colors hover:border-[var(--violet-line)] hover:bg-[var(--violet-wash)]"
                       >
                         {suggestion}
                         <ArrowRight className="size-3.5 shrink-0 text-[var(--violet-strong)]" aria-hidden="true" />
@@ -266,25 +386,35 @@ export function ShoppingChat() {
                 </ul>
               </div>
             )}
-            <div role="log" aria-label="消息记录" className="mx-auto w-full max-w-3xl space-y-5 px-4 sm:px-8">
+            <div role="log" aria-label="消息记录" className="mx-auto w-full max-w-5xl space-y-7 px-4 empty:hidden sm:px-8">
               {visibleMessages.map((message, index) => (
-                <div key={index} className={cn("flex first:pt-6", message.role === "user" && "justify-end")}>
-                  <div className="max-w-[92%] min-w-0 last:mb-1 sm:max-w-[85%]">
-                    <p className={cn("mb-1.5 text-xs text-[var(--muted-foreground)]", message.role === "user" && "text-right")}>
-                      {message.role === "user" ? "你" : "购物助理"}
+                <div key={index} className={cn("flex items-start gap-3 first:pt-6 sm:gap-4", message.role === "user" && "flex-row-reverse")}>
+                  <span className={cn(
+                    "grid size-9 shrink-0 place-items-center rounded-xl sm:size-10",
+                    message.role === "user"
+                      ? "border bg-white text-[var(--muted-foreground)]"
+                      : "bg-[var(--violet)] text-white",
+                  )}>
+                    {message.role === "user"
+                      ? <UserRound className="size-4" aria-hidden="true" />
+                      : <Sparkles className="size-[18px]" aria-hidden="true" />}
+                  </span>
+                  <div className={cn("min-w-0", message.role === "user" ? "max-w-[78%]" : "flex-1 pr-0 sm:pr-5")}>
+                    <p className={message.role === "user" ? "sr-only" : "mb-1.5 text-xs font-medium text-[var(--muted-foreground)]"}>
+                      {message.role === "user" ? "你" : "AgentOS 导购助理"}
                     </p>
                     {message.role === "user" ? (
-                      <p className="whitespace-pre-wrap break-words rounded-[13px] border border-[var(--violet-line)] bg-[var(--violet-wash)] px-4 py-3 text-sm leading-7">
+                      <p className="whitespace-pre-wrap break-words rounded-2xl rounded-tr-md bg-[var(--ink)] px-4 py-2.5 text-sm leading-6 text-white">
                         {message.content}
                       </p>
                     ) : (
-                      <div className="rounded-[13px] border bg-white px-4 py-3 text-sm leading-7">
+                      <div className="min-w-0 break-words text-sm leading-7">
                         {message.steps && message.steps.length > 0 && (
                           <ol
                             aria-label="导购步骤"
                             className={cn(
                               "flex flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5",
-                              message.content && "mb-2.5 border-b pb-2.5",
+                              message.content && "mb-2.5",
                             )}
                           >
                             {message.steps.map((step, stepIndex, steps) => {
@@ -313,24 +443,31 @@ export function ShoppingChat() {
                           </ol>
                         )}
                         {message.content && <ChatMarkdown content={message.content} />}
+                        {message.order_preview && conversationId && (
+                          <OrderConfirmation
+                            key={message.order_preview.id}
+                            preview={message.order_preview}
+                            conversationId={conversationId}
+                          />
+                        )}
                       </div>
                     )}
                   </div>
                 </div>
               ))}
             </div>
-            {pending && streamedSteps.length === 0 && (
-              <p role="status" className="mx-auto w-full max-w-3xl px-4 py-4 text-xs text-[var(--muted-foreground)] sm:px-8">
-                购物助理正在回复…
+            {pending && !streamedReply && streamedSteps.length === 0 && (
+              <p role="status" className="mx-auto flex w-full max-w-5xl items-center gap-2 px-4 py-4 text-xs text-[var(--muted-foreground)] sm:px-8">
+                <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" /> 购物助理正在回复…
               </p>
             )}
             {visibleMessages.length > 0 && !pending && <div className="shrink-0 pb-5" />}
           </div>
 
-          <form onSubmit={send} className="mt-auto border-t bg-[var(--surface)] px-4 py-3 sm:px-6">
+          <form onSubmit={send} className="mx-auto mt-auto w-full max-w-5xl shrink-0 px-4 pb-3 pt-2 sm:px-8 sm:pb-4">
             {error && <p role="alert" className="mb-2 text-sm text-[var(--danger)]">{error}</p>}
             <label htmlFor="chat-message" className="sr-only">给购物助理发消息</label>
-            <div className="flex items-end gap-3">
+            <div className="flex items-end gap-2 rounded-2xl border bg-white p-2 shadow-sm focus-within:border-[var(--violet)] sm:p-2.5">
               <textarea
                 id="chat-message"
                 ref={textarea}
@@ -346,15 +483,23 @@ export function ShoppingChat() {
                 maxLength={MESSAGE_LIMIT}
                 rows={2}
                 placeholder="输入预算、用途，或接着问上一款商品…"
-                className="min-w-0 flex-1 resize-none rounded-lg border bg-white px-3 py-2 text-sm leading-6 placeholder:text-[var(--muted-foreground)]"
+                className="min-w-0 flex-1 resize-none rounded-lg bg-transparent px-2 py-1.5 text-base leading-6 placeholder:text-[var(--muted-foreground)] focus-visible:outline-none sm:text-sm"
               />
               <Button type="submit" variant="accent" disabled={busy || !draft.trim()} className="h-10">
                 <Send aria-hidden="true" /> 发送
               </Button>
             </div>
+            <p className="mt-2 text-center text-[11px] text-[var(--muted-foreground)]">价格、库存及下单均为教学模拟</p>
           </form>
         </section>
-      </div>
-    </main>
+        <ShoppingResults
+          activity={latestShoppingMessage?.shopping_activity}
+          preview={latestShoppingMessage?.order_preview}
+          busy={busy}
+          visible={pane === "results"}
+          onPrompt={usePrompt}
+        />
+      </main>
+    </div>
   );
 }

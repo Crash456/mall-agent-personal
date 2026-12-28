@@ -1,3 +1,5 @@
+import type { OrderPreview } from "@/lib/orders";
+
 type ChatRequest = {
   message: string;
   conversation_id: string | null;
@@ -7,13 +9,25 @@ type ChatRequest = {
 export const chatStepLabels = {
   search_products: "搜索商品",
   get_product_inventory: "查询库存",
+  prepare_order: "核对下单信息",
   recommend: "最终推荐",
   prepare_reply: "整理回复",
 } as const;
 
 export type ChatStep = keyof typeof chatStepLabels;
 
-type ChatResponse = { output: string; conversation_id: string; steps: ChatStep[] };
+export type ShoppingActivity = {
+  name: Exclude<ChatStep, "recommend" | "prepare_reply">;
+  products: { sku: string; name: string; price: number; stock: number }[];
+};
+
+type ChatResponse = {
+  output: string;
+  conversation_id: string;
+  steps: ChatStep[];
+  order_preview?: OrderPreview;
+  shopping_activity?: ShoppingActivity[];
+};
 
 export async function streamChat(
   request: ChatRequest,
@@ -77,7 +91,13 @@ export async function streamChat(
             if (typeof payload.output !== "string" || typeof payload.conversation_id !== "string") {
               throw new Error("导购没有返回有效内容，请重试。");
             }
-            return { output: payload.output, conversation_id: payload.conversation_id, steps };
+            return {
+              output: payload.output,
+              conversation_id: payload.conversation_id,
+              order_preview: payload.order_preview,
+              shopping_activity: payload.shopping_activity,
+              steps,
+            };
           case "error":
             throw new Error(typeof payload.detail === "string" ? payload.detail : "导购回复中断，请重试。");
         }

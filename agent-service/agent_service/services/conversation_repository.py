@@ -6,7 +6,27 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
-from agent_service.models.chat import ChatMessage, ConversationDetail, ConversationSummary
+from pydantic import TypeAdapter
+
+from agent_service.models.chat import (
+    ChatMessage,
+    ConversationDetail,
+    ConversationSummary,
+    OrderPreview,
+    ShoppingActivity,
+)
+
+shopping_activity_list = TypeAdapter(list[ShoppingActivity])
+CONVERSATION_SUMMARY_SQL = """
+    SELECT c.id, c.title, c.updated_at,
+        (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id) AS message_count,
+        COALESCE(
+            (SELECT substr(content, 1, 160) FROM messages
+             WHERE conversation_id = c.id ORDER BY position DESC LIMIT 1),
+            ''
+        ) AS last_message
+    FROM conversations AS c
+"""
 
 
 class ConversationConflictError(Exception):
@@ -32,6 +52,22 @@ class ConversationRepository:
                     content TEXT NOT NULL,
                     PRIMARY KEY (conversation_id, position)
                 );
+                CREATE TABLE IF NOT EXISTS message_order_previews (
+                    conversation_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    preview TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, position),
+                    FOREIGN KEY (conversation_id, position)
+                        REFERENCES messages(conversation_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS message_shopping_activity (
+                    conversation_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    activity TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, position),
+                    FOREIGN KEY (conversation_id, position)
+                        REFERENCES messages(conversation_id, position)
+                );
                 """
             )
 
@@ -45,7 +81,7 @@ class ConversationRepository:
     def list_conversations(self) -> list[ConversationSummary]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, title, updated_at FROM conversations ORDER BY updated_at DESC, id"
+                CONVERSATION_SUMMARY_SQL + " ORDER BY c.updated_at DESC, c.id"
             ).fetchall()
         return [ConversationSummary(**dict(row)) for row in rows]
 
@@ -53,17 +89,38 @@ class ConversationRepository:
         with self._connect() as connection:
             connection.execute("BEGIN")
             conversation = connection.execute(
-                "SELECT id, title, updated_at FROM conversations WHERE id = ?",
+                CONVERSATION_SUMMARY_SQL + " WHERE c.id = ?",
                 (conversation_id,),
             ).fetchone()
             if conversation is None:
                 return None
             rows = connection.execute(
-                "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY position",
+                """
+                SELECT role, content, preview, activity
+                FROM messages
+                LEFT JOIN message_order_previews USING (conversation_id, position)
+                LEFT JOIN message_shopping_activity USING (conversation_id, position)
+                WHERE conversation_id = ? ORDER BY position
+                """,
                 (conversation_id,),
             ).fetchall()
         return ConversationDetail(
-            **dict(conversation), messages=[ChatMessage(**dict(row)) for row in rows]
+            **dict(conversation),
+            messages=[
+                ChatMessage(
+                    role=row["role"],
+                    content=row["content"],
+                    order_preview=(
+                        OrderPreview.model_validate_json(row["preview"]) if row["preview"] else None
+                    ),
+                    shopping_activity=(
+                        shopping_activity_list.validate_json(row["activity"])
+                        if row["activity"]
+                        else []
+                    ),
+                )
+                for row in rows
+            ],
         )
 
     def save_messages(
@@ -103,6 +160,26 @@ class ConversationRepository:
                 [
                     (conversation_id, position, message.role, message.content)
                     for position, message in enumerate(messages, start=expected_count)
+                ],
+            )
+            connection.executemany(
+                "INSERT INTO message_order_previews (conversation_id, position, preview) VALUES (?, ?, ?)",
+                [
+                    (conversation_id, position, message.order_preview.model_dump_json())
+                    for position, message in enumerate(messages, start=expected_count)
+                    if message.order_preview is not None
+                ],
+            )
+            connection.executemany(
+                "INSERT INTO message_shopping_activity (conversation_id, position, activity) VALUES (?, ?, ?)",
+                [
+                    (
+                        conversation_id,
+                        position,
+                        shopping_activity_list.dump_json(message.shopping_activity).decode(),
+                    )
+                    for position, message in enumerate(messages, start=expected_count)
+                    if message.shopping_activity
                 ],
             )
         return conversation_id
