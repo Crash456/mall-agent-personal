@@ -20,6 +20,10 @@ class Product(BaseModel):
     name: str
     price: int = Field(ge=0, description="Price in CNY")
     stock: int = Field(ge=0)
+    category_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    attributes: dict[str, str | int | float | bool] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
 
 
 class ProductSearchResult(BaseModel):

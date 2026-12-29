@@ -1,7 +1,10 @@
 from decimal import ROUND_HALF_UP, Decimal
+from math import isfinite
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from agent_service.models.catalog import AttributeDefinition, CategoryAttributes
 
 
 class SpecModel(BaseModel):
@@ -78,6 +81,21 @@ class Requirement(SpecModel):
     unit: ShortText | None = None
 
 
+AttributeScalar = ShortText | int | float | bool
+
+
+class AttributeCondition(SpecModel):
+    operator: Literal["eq", "gte", "lte", "contains", "one_of", "exclude"] = "eq"
+    value: AttributeScalar | SpecList[AttributeScalar]
+
+
+class SpecAttribute(SpecModel):
+    label: str
+    type: Literal["text", "number", "boolean"]
+    unit: str | None = None
+    preference: Fact[AttributeCondition] | None = None
+
+
 class BrandsPatch(SpecModel):
     only: list[ShortText] | None = None
     preferred: list[ShortText] | None = None
@@ -92,6 +110,8 @@ class Brands(SpecModel):
 
 class PurchaseSpecPatch(SpecModel):
     category: FactInput[ShortText] | None = None
+    category_schema: CategoryAttributes | None = None
+    attributes: dict[str, FactInput[AttributeCondition] | None] = Field(default_factory=dict)
     budget: BudgetPatch | None = None
     use_cases: SpecList[FactInput[UseCase]] | None = None
     brands: BrandsPatch | None = None
@@ -99,10 +119,15 @@ class PurchaseSpecPatch(SpecModel):
     priorities: SpecList[FactInput[ShortText]] | None = None
     quantity: FactInput[Annotated[int, Field(gt=0, strict=True)]] | None = None
     delivery: FactInput[ShortText] | None = None
+    condition: FactInput[ShortText] | None = None
+    warranty: FactInput[ShortText] | None = None
+    urgency: FactInput[ShortText] | None = None
 
 
 class PurchaseSpec(SpecModel):
     category: Fact[ShortText] | None = None
+    category_id: str | None = None
+    attributes: dict[str, SpecAttribute] = Field(default_factory=dict)
     budget: Budget = Field(default_factory=Budget)
     use_cases: list[Fact[UseCase]] = Field(default_factory=list)
     brands: Brands = Field(default_factory=Brands)
@@ -110,6 +135,9 @@ class PurchaseSpec(SpecModel):
     priorities: list[Fact[ShortText]] = Field(default_factory=list)
     quantity: Fact[int] | None = None
     delivery: Fact[ShortText] | None = None
+    condition: Fact[ShortText] | None = None
+    warranty: Fact[ShortText] | None = None
+    urgency: Fact[ShortText] | None = None
 
 
 class PurchaseSpecSnapshot(SpecModel):
@@ -200,8 +228,31 @@ def apply_budget(previous: Budget, patch: BudgetPatch | None, source: str) -> Bu
 
 
 def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: str) -> PurchaseSpec:
-    updated = previous.model_dump()
+    updated = dict(previous)
+    if (
+        "category" in patch.model_fields_set
+        and previous.category
+        and (patch.category is None or previous.category.value != patch.category.value)
+    ):
+        updated["requirements"] = []
+    if "category_schema" in patch.model_fields_set:
+        schema = patch.category_schema
+        category_id = schema.category_id if schema else None
+        stored = previous.attributes if category_id == previous.category_id else {}
+        updated["category_id"] = category_id
+        updated["attributes"] = (
+            {
+                definition.key: apply_attribute(
+                    definition, stored.get(definition.key), patch.attributes, source
+                )
+                for definition in schema.attributes
+            }
+            if schema
+            else {}
+        )
     for key in patch.model_fields_set:
+        if key in ("category_schema", "attributes"):
+            continue
         value = getattr(patch, key)
         old = getattr(previous, key)
         if key == "budget":
@@ -239,13 +290,85 @@ def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: s
                 if value is not None
                 else None
             )
+    if patch.category_schema:
+        mapped_names = {
+            name.casefold()
+            for definition in patch.category_schema.attributes
+            if updated["attributes"][definition.key].preference
+            for name in (definition.key, definition.label, *definition.aliases)
+        }
+        updated["requirements"] = [
+            item
+            for item in updated["requirements"]
+            if item.value.attribute.casefold() not in mapped_names
+        ]
     return PurchaseSpec.model_validate(updated)
+
+
+def accepts_attribute(definition: AttributeDefinition, condition: AttributeCondition) -> bool:
+    value, operator = condition.value, condition.operator
+    if isinstance(value, list):
+        if not value or operator not in ("one_of", "exclude"):
+            return False
+        values = value
+    elif operator == "one_of":
+        return False
+    else:
+        values = [value]
+    if operator in ("gte", "lte") and definition.type != "number":
+        return False
+    if operator == "contains" and definition.type != "text":
+        return False
+    if definition.type == "boolean":
+        return all(isinstance(item, bool) for item in values)
+    if definition.type == "text":
+        return all(isinstance(item, str) for item in values)
+    return all(
+        type(item) in (int, float) and 0 <= item <= 1e12 and isfinite(item) for item in values
+    )
+
+
+def apply_attribute(
+    definition: AttributeDefinition,
+    stored: SpecAttribute | None,
+    changes: dict[str, FactInput[AttributeCondition] | None],
+    source: str,
+) -> SpecAttribute:
+    preference = (
+        stored.preference
+        if stored and (stored.type, stored.unit) == (definition.type, definition.unit)
+        else None
+    )
+    if definition.key in changes:
+        change = changes[definition.key]
+        if change is None:
+            preference = None
+        elif accepts_attribute(definition, change.value):
+            preference = make_fact(
+                change.value, source, change.constraint, preference, change.origin
+            )
+    return SpecAttribute(
+        label=definition.label, type=definition.type, unit=definition.unit, preference=preference
+    )
 
 
 def unchanged_patch_fields(
     previous: PurchaseSpec, latest: PurchaseSpec, patch: PurchaseSpecPatch
 ) -> bool:
     for key in patch.model_fields_set:
+        if key == "category_schema":
+            if (previous.category_id, previous.category) != (latest.category_id, latest.category):
+                return False
+            if "category" in patch.model_fields_set and previous.attributes != latest.attributes:
+                return False
+            continue
+        if key == "attributes":
+            if any(
+                previous.attributes.get(name) != latest.attributes.get(name)
+                for name in patch.attributes
+            ):
+                return False
+            continue
         change = getattr(patch, key)
         before, after = getattr(previous, key), getattr(latest, key)
         if (

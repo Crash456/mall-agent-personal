@@ -27,7 +27,7 @@ export type ChatStep = keyof typeof chatStepLabels;
 
 export type ShoppingActivity = {
   name: Exclude<ChatStep, "get_cart" | "recommend" | "prepare_reply">;
-  products: { sku: string; name: string; price: number; stock: number }[];
+  products: { sku: string; name: string; price: number; stock: number; category_id?: string }[];
 };
 
 type ChatResponse = {

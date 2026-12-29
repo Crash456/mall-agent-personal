@@ -1,38 +1,156 @@
 import asyncio
 import json
+from typing import Literal
 
-from agent_service.core.config import SERVICE_DIR, Settings
+import httpx
+from openai import AsyncOpenAI
+
+from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
+from agent_service.models.catalog import CatalogCategory
 from agent_service.models.chat import ChatMessage
-from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch
+from agent_service.models.purchase_spec import (
+    FactInput,
+    PurchaseSpec,
+    PurchaseSpecPatch,
+    ShortText,
+    SpecModel,
+)
 from agent_service.services.agent_runtime import model_client
+from agent_service.services.mall_client import MallCatalogUnavailable, mall_session
 
 SPEC_PROMPT_PATH = SERVICE_DIR / "prompts" / "purchase-spec.md"
+CATEGORY_PROMPT_PATH = SERVICE_DIR / "prompts" / "purchase-category.md"
+
+
+class CategoryDecision(SpecModel):
+    action: Literal["keep", "choose", "clear"]
+    category_id: ShortText | None = None
+    category_name: ShortText | None = None
+
+
+def match_category(categories: list[CatalogCategory], name: str | None) -> CatalogCategory | None:
+    if not name:
+        return None
+    return next(
+        (
+            category
+            for category in categories
+            if name.casefold()
+            in {value.casefold() for value in (category.id, category.name, *category.aliases)}
+        ),
+        None,
+    )
+
+
+async def model_json(
+    client: AsyncOpenAI,
+    config: ModelConfig,
+    prompt: str,
+    inputs: dict[str, object],
+    max_tokens: int,
+) -> str:
+    extra_body = {key: value for key, value in config.extra_body.items() if key != "max_tokens"}
+    for _ in range(2):
+        response = await client.chat.completions.create(
+            model=config.name,
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=max_tokens,
+            extra_body=extra_body,
+        )
+        content = response.choices[0].message.content if response.choices else None
+        if content and content.strip():
+            return content
+    return ""
 
 
 async def extract_spec(
     previous: PurchaseSpec, message: str, history: list[ChatMessage], settings: Settings
 ) -> PurchaseSpecPatch:
-    prompt = SPEC_PROMPT_PATH.read_text(encoding="utf-8")
-    inputs = {
-        "previous_spec": previous.model_dump(mode="json", exclude_none=True),
-        "recent_messages": [{"role": item.role, "content": item.content} for item in history[-6:]],
-        "current_user_message": message,
-    }
+    recent = [{"role": item.role, "content": item.content} for item in history[-6:]]
+    conversation = {"recent_messages": recent, "current_user_message": message}
     config = settings.model
-    extra_body = {key: value for key, value in config.extra_body.items() if key != "max_tokens"}
-    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
-        for _ in range(2):
-            response = await client.chat.completions.create(
-                model=config.name,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
-                ],
-                response_format={"type": "json_object"},
-                max_tokens=max(config.max_tokens, 2048),
-                extra_body=extra_body,
+    # Catalog metadata is used by the workflow before the Agent's REST/MCP tools run.
+    async with (
+        model_client(settings) as client,
+        asyncio.timeout(config.timeout_seconds),
+        mall_session(settings, "rest") as mall,
+    ):
+        try:
+            categories = await mall.list_categories()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise MallCatalogUnavailable from exc
+        previous_name = previous.category.value if previous.category else None
+        existing = match_category(categories, previous.category_id or previous_name)
+        decision = CategoryDecision.model_validate_json(
+            await model_json(
+                client,
+                config,
+                CATEGORY_PROMPT_PATH.read_text(encoding="utf-8"),
+                {
+                    **conversation,
+                    "previous_category": previous_name,
+                    "catalog": [item.model_dump() for item in categories],
+                },
+                min(config.max_tokens, 512),
             )
-            content = response.choices[0].message.content if response.choices else None
-            if content and content.strip():
-                return PurchaseSpecPatch.model_validate_json(content)
-    return PurchaseSpecPatch.model_validate_json("")
+        )
+        category = existing
+        category_name = previous_name
+        if decision.action == "clear":
+            category, category_name = None, None
+        elif decision.action == "choose":
+            category = match_category(categories, decision.category_id) or match_category(
+                categories, decision.category_name
+            )
+            category_name = category.name if category else decision.category_name
+            if category and existing and category.id == existing.id:
+                category_name = previous_name
+            if not category_name:
+                category, category_name = existing, previous_name
+
+        try:
+            schema = await mall.get_category_attributes(category.id) if category else None
+        except (httpx.HTTPError, ValueError) as exc:
+            raise MallCatalogUnavailable from exc
+        if schema and schema.category_id != category.id:
+            raise MallCatalogUnavailable
+
+        category_changed = (category.id if category else None) != (
+            existing.id if existing else None
+        )
+        category_changed |= category is None and category_name != previous_name
+        baseline = previous.model_dump(mode="json", exclude_none=True)
+        if category_changed and previous.category:
+            baseline.update({"attributes": {}, "requirements": []})
+        raw = PurchaseSpecPatch.model_validate_json(
+            await model_json(
+                client,
+                config,
+                SPEC_PROMPT_PATH.read_text(encoding="utf-8"),
+                {
+                    **conversation,
+                    "previous_spec": baseline,
+                    "category": category_name,
+                    "category_changed": category_changed,
+                    "category_attributes": [item.model_dump() for item in schema.attributes]
+                    if schema
+                    else [],
+                },
+                max(config.max_tokens, 2048),
+            )
+        )
+        updates = {
+            key: getattr(raw, key)
+            for key in raw.model_fields_set
+            if key not in ("category", "category_schema")
+        }
+        updates["category_schema"] = schema
+        if category_changed or category_name != previous_name:
+            updates["category"] = (
+                FactInput(value=category_name, constraint="hard") if category_name else None
+            )
+        return PurchaseSpecPatch.model_validate(updates)

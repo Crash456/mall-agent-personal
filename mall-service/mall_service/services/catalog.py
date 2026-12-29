@@ -3,8 +3,12 @@ from mall_service.repositories import product_repository
 from mall_service.repositories.order_repository import order_repository
 
 
-def search_products(max_price: int | None = None, keyword: str = "") -> list[Product]:
+def search_products(
+    max_price: int | None = None, keyword: str = "", category_id: str | None = None
+) -> list[Product]:
     products = product_repository.list_all()
+    if category_id is not None:
+        products = [product for product in products if product.category_id == category_id]
     if max_price is not None:
         products = [product for product in products if product.price <= max_price]
     keyword = keyword.strip().casefold()

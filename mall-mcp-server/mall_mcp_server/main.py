@@ -68,12 +68,14 @@ def create_app(
 
     @server.tool()
     async def search_products(
-        max_price: int | None = None, keyword: str = ""
+        max_price: int | None = None, keyword: str = "", category_id: str | None = None
     ) -> ProductSearchResult:
         """按商品名称或 SKU 搜索模拟商品，可指定人民币最高价格。"""
         params: dict[str, str | int] = {"keyword": keyword}
         if max_price is not None:
             params["max_price"] = max_price
+        if category_id is not None:
+            params["category_id"] = category_id
         products = await call_mall("GET", "/api/v1/products", params=params)
         return ProductSearchResult.model_validate({"products": products})
 

@@ -109,7 +109,7 @@ async def run_agent(
         asyncio.timeout(config.timeout_seconds),
         mall_session(settings, request.mall_transport) as mall,
     ):
-        context = ShoppingContext(mall=mall, budget=snapshot.spec.budget)
+        context = ShoppingContext(mall=mall, spec=snapshot.spec)
         result = await Runner.run(
             build_agent(config, client, snapshot),
             input=agent_input(request),
@@ -129,7 +129,7 @@ async def stream_agent(
         asyncio.timeout(config.timeout_seconds),
         mall_session(settings, request.mall_transport) as mall,
     ):
-        context = ShoppingContext(mall=mall, budget=snapshot.spec.budget)
+        context = ShoppingContext(mall=mall, spec=snapshot.spec)
         result = Runner.run_streamed(
             build_agent(config, client, snapshot),
             input=agent_input(request),

@@ -14,7 +14,14 @@ def mcp_client(handler) -> TestClient:
 
 
 def test_mcp_tools_forward_to_mall_rest() -> None:
-    product = {"sku": "NB-XP14", "name": "星河 Pro 14", "price": 8699, "stock": 28}
+    product = {
+        "sku": "NB-XP14",
+        "name": "星河 Pro 14",
+        "price": 8699,
+        "stock": 28,
+        "category_id": "laptop",
+        "attributes": {"ram_size": 16},
+    }
     cart = {
         "mock": True,
         "items": [{"sku": product["sku"], "name": product["name"], "quantity": 1}],
@@ -34,7 +41,13 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
     requests = iter(
         [
             ("GET", "/api/v1/cart", {}, None, cart),
-            ("GET", "/api/v1/products", {"max_price": "9000", "keyword": "星河"}, None, [product]),
+            (
+                "GET",
+                "/api/v1/products",
+                {"max_price": "9000", "keyword": "星河", "category_id": "laptop"},
+                None,
+                [product],
+            ),
             ("PUT", order_path, {}, order_request, order),
             ("GET", "/api/v1/products/NB-XP14", {}, None, current_product),
             ("POST", f"{order_path}/pay", {}, None, paid),
@@ -63,7 +76,11 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
         }
         calls = [
             ("get_cart", {}, cart),
-            ("search_products", {"max_price": 9000, "keyword": "星河"}, {"products": [product]}),
+            (
+                "search_products",
+                {"max_price": 9000, "keyword": "星河", "category_id": "laptop"},
+                {"products": [product]},
+            ),
             ("confirm_order", {"order_id": order_id, "request": order_request}, order),
             ("get_product", {"sku": product["sku"]}, current_product),
             ("pay_order", {"order_id": order_id}, paid),

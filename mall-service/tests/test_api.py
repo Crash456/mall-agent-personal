@@ -23,7 +23,7 @@ def test_health_check() -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["service"] == "mall-service"
-    assert payload["product_count"] == 3
+    assert payload["product_count"] == 5
 
 
 def test_mock_cart_uses_catalog_product() -> None:
@@ -40,19 +40,46 @@ def test_list_products() -> None:
     response = client.get("/api/v1/products")
 
     assert response.status_code == 200
-    assert response.json()[0] == {
+    first = response.json()[0]
+    assert {key: first[key] for key in ("sku", "name", "price", "stock", "category_id")} == {
         "sku": "NB-B26",
         "name": "极光 Studio 16",
         "price": 9199,
         "stock": 12,
+        "category_id": "laptop",
     }
+    assert first["attributes"]["ram_size"] == 32
 
 
 def test_filter_products() -> None:
-    response = client.get("/api/v1/products", params={"max_price": 9000})
+    response = client.get("/api/v1/products", params={"max_price": 9000, "category_id": "laptop"})
 
     assert response.status_code == 200
     assert [product["sku"] for product in response.json()] == ["NB-XP14"]
+
+
+def test_category_attributes_are_typed_and_match_mock_products() -> None:
+    assert [category["id"] for category in client.get("/api/v1/categories").json()] == [
+        "phone",
+        "laptop",
+    ]
+    phone = client.get("/api/v1/categories/phone/attributes").json()
+    laptop = client.get("/api/v1/categories/laptop/attributes").json()
+    assert phone["mock"] is True
+    assert phone["category_id"] == "phone"
+    phone_attributes = {item["key"]: item for item in phone["attributes"]}
+    laptop_attributes = {item["key"]: item for item in laptop["attributes"]}
+    assert phone_attributes["color"]["type"] == "text"
+    assert phone_attributes["memory_size"]["unit"] == "GB"
+    assert phone_attributes["esim"]["type"] == "boolean"
+    assert "esim" not in laptop_attributes
+    assert laptop_attributes["weight"]["unit"] == "kg"
+    assert client.get("/api/v1/categories/unknown/attributes").status_code == 404
+
+    products = client.get("/api/v1/products", params={"category_id": "phone"}).json()
+    assert all(product["category_id"] == "phone" for product in products)
+    assert products[0]["attributes"]["color"] == "土豪金"
+    assert all(set(product["attributes"]) <= phone_attributes.keys() for product in products)
 
 
 def test_search_products_by_sku_and_name() -> None:

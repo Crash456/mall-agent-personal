@@ -9,7 +9,7 @@ from agents import RunContextWrapper, function_tool
 from pydantic import Field, TypeAdapter
 
 from agent_service.models.chat import OrderPreview, ProductSnapshot, ShoppingActivity
-from agent_service.models.purchase_spec import Budget
+from agent_service.models.purchase_spec import AttributeCondition, AttributeScalar, PurchaseSpec
 from agent_service.services.mall_client import MallClient, MallMCPToolError
 
 product_list = TypeAdapter(list[ProductSnapshot])
@@ -20,7 +20,34 @@ class ShoppingContext:
     mall: MallClient
     order_preview: OrderPreview | None = None
     activity: list[ShoppingActivity] = field(default_factory=list)
-    budget: Budget = field(default_factory=Budget)
+    spec: PurchaseSpec = field(default_factory=PurchaseSpec)
+
+
+def matches_attribute(actual: AttributeScalar | None, condition: AttributeCondition) -> bool:
+    if actual is None:
+        return False
+    expected = condition.value
+    if condition.operator in ("one_of", "exclude"):
+        options = expected if isinstance(expected, list) else [expected]
+        matched = any(match_value(actual, item) for item in options)
+        return matched if condition.operator == "one_of" else not matched
+    if condition.operator == "contains":
+        return (
+            isinstance(actual, str)
+            and isinstance(expected, str)
+            and (expected.casefold() in actual.casefold())
+        )
+    if condition.operator in ("gte", "lte"):
+        if type(actual) not in (int, float) or type(expected) not in (int, float):
+            return False
+        return actual >= expected if condition.operator == "gte" else actual <= expected
+    return match_value(actual, expected)
+
+
+def match_value(actual: AttributeScalar, expected: object) -> bool:
+    if isinstance(actual, str) and isinstance(expected, str):
+        return actual.casefold() == expected.casefold()
+    return actual == expected
 
 
 @function_tool
@@ -39,28 +66,41 @@ async def search_products(
 ) -> str:
     """Search mock products by name or SKU, with an optional maximum price in CNY."""
     shopping = context.context
-    budget = shopping.budget
-    interval = budget.preferred_range.value if budget.preferred_range else None
-    if budget.currency == "CNY" and (
-        budget.max_price or budget.min_price or budget.target_price or interval
-    ):
+    budget = shopping.spec.budget
+    in_cny = budget.currency == "CNY"
+    interval = budget.preferred_range.value if in_cny and budget.preferred_range else None
+    if in_cny and (budget.max_price or budget.min_price or budget.target_price or interval):
         max_price = floor(budget.max_price.value) if budget.max_price else None
-    products = await shopping.mall.search_products(max_price, keyword)
-    if budget.currency == "CNY":
-        if minimum := budget.min_price:
-            products = [item for item in products if item["price"] >= minimum.value]
-        if interval or budget.target_price:
-            target = (
-                budget.target_price.value
-                if budget.target_price
-                else (interval.min + interval.max) / 2
+    products = await shopping.mall.search_products(max_price, keyword, shopping.spec.category_id)
+    if in_cny and (minimum := budget.min_price):
+        products = [item for item in products if item["price"] >= minimum.value]
+    preferences = {
+        key: attr.preference for key, attr in shopping.spec.attributes.items() if attr.preference
+    }
+    if preferences:
+        products = [
+            item
+            for item in products
+            if all(
+                matches_attribute(item.get("attributes", {}).get(key), preference.value)
+                for key, preference in preferences.items()
+                if preference.constraint == "hard"
             )
-            products.sort(
-                key=lambda item: (
-                    interval is not None and not interval.min <= item["price"] <= interval.max,
-                    abs(item["price"] - target),
-                )
-            )
+        ]
+    target = budget.target_price.value if in_cny and budget.target_price else None
+    if target is None and interval:
+        target = (interval.min + interval.max) / 2
+    products.sort(
+        key=lambda item: (
+            interval is not None and not interval.min <= item["price"] <= interval.max,
+            -sum(
+                matches_attribute(item.get("attributes", {}).get(key), preference.value)
+                for key, preference in preferences.items()
+                if preference.constraint == "soft"
+            ),
+            abs(item["price"] - target) if target is not None else 0,
+        )
+    )
     context.context.activity.append(
         ShoppingActivity(name="search_products", products=product_list.validate_python(products))
     )

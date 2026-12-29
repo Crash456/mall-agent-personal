@@ -65,7 +65,7 @@ const suggestions = [
   "帮我找一台 9000 元以内的笔记本",
   "星河 Pro 14 还有库存吗？",
   "对比星河 Pro 14 和极光 Studio 16 的价格",
-  "我想买 1 台星河 Pro 14",
+  "想买全新手机，土豪金，存储至少 256 GB",
 ];
 
 async function fetchChatJson<T>(path: string, errorMessage: string, init?: RequestInit): Promise<T> {
@@ -468,7 +468,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
                 </span>
                 <h2 className="text-2xl font-semibold tracking-tight sm:text-[28px]">想买什么？</h2>
                 <p className="mt-2 text-sm leading-6 text-[var(--muted-foreground)]">
-                  告诉我你的预算和用途，我可以帮你挑选笔记本、比较价格和查询库存。
+                  告诉我你的预算、用途或偏好的配置，我可以帮你挑选手机和笔记本电脑。
                 </p>
                 <ul className="mt-5 grid gap-2.5 sm:grid-cols-2">
                   {suggestions.map((suggestion) => (

@@ -1,4 +1,4 @@
-import { ArrowUpRight, Database, LayoutList, ShoppingBag } from "lucide-react";
+import { ArrowUpRight, Database, LayoutList, ShoppingBag, Smartphone } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ProductVisual } from "@/components/demo/product-visual";
@@ -59,7 +59,13 @@ export function ShoppingResults({ activity, preview, busy, visible, onPrompt, pu
                 {products.map((product) => (
                   <li key={product.sku} className="rounded-xl border bg-[var(--surface)] shadow-sm">
                     <div className="flex items-center gap-3 p-3">
-                      <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
+                      {product.category_id === "phone" ? (
+                        <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-[var(--violet-wash)] text-[var(--violet-strong)]">
+                          <Smartphone className="size-7" aria-hidden="true" />
+                        </span>
+                      ) : (
+                        <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
+                      )}
                       <div className="min-w-0 flex-1">
                         <p className="break-words text-sm font-semibold">{product.name}</p>
                         <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">

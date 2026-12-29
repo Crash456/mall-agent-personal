@@ -3,9 +3,10 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException
 
 from mall_service.models.cart import Cart
+from mall_service.models.category import Category, CategoryAttributes
 from mall_service.models.order import ConfirmOrder, Order
 from mall_service.models.product import Product
-from mall_service.repositories import product_repository
+from mall_service.repositories import category_repository, product_repository
 from mall_service.repositories.order_repository import OrderError, order_repository
 from mall_service.services import cart, catalog
 
@@ -31,8 +32,26 @@ def get_cart() -> Cart:
 def list_products(
     max_price: int | None = None,
     keyword: str = "",
+    category_id: str | None = None,
 ) -> list[Product]:
-    return catalog.search_products(max_price, keyword)
+    return catalog.search_products(max_price, keyword, category_id)
+
+
+@api_router.get("/categories", response_model=list[Category], tags=["catalog"])
+def list_categories() -> list[Category]:
+    """列出模拟商城支持的商品类目。"""
+    return category_repository.list_all()
+
+
+@api_router.get(
+    "/categories/{category_id}/attributes", response_model=CategoryAttributes, tags=["catalog"]
+)
+def list_category_attributes(category_id: str) -> CategoryAttributes:
+    """查询模拟类目支持的商品属性定义。"""
+    result = category_repository.get_attributes(category_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="找不到该模拟商品类目。")
+    return result
 
 
 @api_router.get("/products/{sku}", response_model=Product, tags=["products"])

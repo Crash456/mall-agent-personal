@@ -9,8 +9,10 @@ import httpx
 import httpx2
 from mcp import Client, MCPError
 from mcp.client.streamable_http import StreamableHTTPError, streamable_http_client
+from pydantic import TypeAdapter
 
 from agent_service.core.config import Settings
+from agent_service.models.catalog import CatalogCategory, CategoryAttributes
 from agent_service.models.chat import MallTransport
 
 logger = logging.getLogger("uvicorn.error.mall_tools")
@@ -22,6 +24,10 @@ class MallMCPUnavailable(RuntimeError):
 
 
 class MallMCPToolError(RuntimeError):
+    pass
+
+
+class MallCatalogUnavailable(RuntimeError):
     pass
 
 
@@ -56,10 +62,24 @@ class MallClient:
     async def get_cart(self) -> dict[str, Any]:
         return await self._request("get_cart", "/api/v1/cart", {})
 
-    async def search_products(self, max_price: int | None, keyword: str) -> list[dict[str, Any]]:
+    async def list_categories(self) -> list[CatalogCategory]:
+        data = await self._request("list_categories", "/api/v1/categories", {})
+        return TypeAdapter(list[CatalogCategory]).validate_python(data)
+
+    async def get_category_attributes(self, category_id: str) -> CategoryAttributes:
+        path = f"/api/v1/categories/{quote(category_id, safe='')}/attributes"
+        return CategoryAttributes.model_validate(
+            await self._request("get_category_attributes", path, {})
+        )
+
+    async def search_products(
+        self, max_price: int | None, keyword: str, category_id: str | None = None
+    ) -> list[dict[str, Any]]:
         params: dict[str, str | int] = {"keyword": keyword}
         if max_price is not None:
             params["max_price"] = max_price
+        if category_id is not None:
+            params["category_id"] = category_id
         result = await self._request("search_products", "/api/v1/products", params)
         return result["products"] if self.mcp is not None else result
 

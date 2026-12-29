@@ -17,8 +17,18 @@ type Budget = {
   min_price: Fact<number> | null;
   max_price: Fact<number> | null;
 };
+type AttributeValue = string | number | boolean;
+type SpecAttribute = {
+  label: string;
+  unit: string | null;
+  preference: Fact<{
+    operator: "eq" | "gte" | "lte" | "contains" | "one_of" | "exclude";
+    value: AttributeValue | AttributeValue[];
+  }> | null;
+};
 type PurchaseSpec = {
   category: Fact<string> | null;
+  attributes?: Record<string, SpecAttribute>;
   budget: Budget;
   use_cases: Fact<{ scenario: string; priority: "primary" | "secondary" }>[];
   brands: { only: Fact<string[]> | null; preferred: Fact<string[]> | null; excluded: Fact<string[]> | null };
@@ -31,6 +41,9 @@ type PurchaseSpec = {
   priorities: Fact<string>[];
   quantity: Fact<number> | null;
   delivery: Fact<string> | null;
+  condition?: Fact<string> | null;
+  warranty?: Fact<string> | null;
+  urgency?: Fact<string> | null;
 };
 export type PurchaseSpecSnapshot = {
   purchase_task_id: string | null;
@@ -41,7 +54,7 @@ export type PurchaseTask = { id: string; title: string; current_version: number 
 export type PurchaseTaskDetail = PurchaseTask & { versions: { version: number; spec: PurchaseSpec }[] };
 
 type SpecRow = { label: string; text: string; tag?: string };
-const compare = { eq: "", gte: "至少 ", lte: "至多 ", contains: "包含 " };
+const compare = { eq: "", gte: "至少 ", lte: "至多 ", contains: "包含 ", one_of: "任选 ", exclude: "排除 " };
 
 function factRow<T>(label: string, fact: Fact<T>, text: string): SpecRow {
   const tag = fact.origin === "inferred" ? "待确认" : fact.constraint === "hard" ? "必须满足" : undefined;
@@ -88,6 +101,11 @@ function specRows(spec: PurchaseSpec): SpecRow[] {
     const unrestricted = brands.every((key) => spec.brands[key]?.value.length === 0);
     rows.push({ label: "品牌", text: unrestricted ? "品牌不限" : "未说明" });
   }
+  return rows;
+}
+
+function additionalRows(spec: PurchaseSpec): SpecRow[] {
+  const rows: SpecRow[] = [];
   for (const item of spec.requirements) {
     const { attribute, operator, value, unit } = item.value;
     const display = typeof value === "boolean" ? (value ? "需要" : "不需要") : String(value);
@@ -97,8 +115,61 @@ function specRows(spec: PurchaseSpec): SpecRow[] {
     rows.push({ label: "取舍顺序", text: spec.priorities.map((item) => item.value).join(" → ") });
   }
   if (spec.quantity) rows.push(factRow("采购数量", spec.quantity, `${spec.quantity.value} 件`));
+  if (spec.condition) rows.push(factRow("商品新旧", spec.condition, spec.condition.value));
+  if (spec.warranty) rows.push(factRow("保修要求", spec.warranty, spec.warranty.value));
+  if (spec.urgency) rows.push(factRow("采购时间", spec.urgency, spec.urgency.value));
   if (spec.delivery) rows.push(factRow("到货要求", spec.delivery, spec.delivery.value));
   return rows;
+}
+
+function SpecRows({ rows }: { rows: SpecRow[] }) {
+  return (
+    <dl className="divide-y">
+      {rows.map(({ label, text, tag }, index) => (
+        <div key={index} className="grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 py-2 text-xs leading-5">
+          <dt className="text-[var(--muted-foreground)]">{label}</dt>
+          <dd className="min-w-0 break-words font-medium">
+            {text}
+            {tag && (
+              <span className="ml-1.5 inline-block whitespace-nowrap text-[10px] font-normal text-[var(--muted-foreground)]">
+                {tag}
+              </span>
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function CategoryAttributes({ attributes }: { attributes: Record<string, SpecAttribute> }) {
+  const rows: SpecRow[] = [];
+  const missing: string[] = [];
+  for (const { label, unit, preference } of Object.values(attributes)) {
+    if (!preference) {
+      missing.push(label);
+      continue;
+    }
+    const { operator, value } = preference.value;
+    const values = Array.isArray(value) ? value : [value];
+    const text = values.map((item) => {
+      if (typeof item === "boolean") return item ? "需要" : "不需要";
+      return typeof item === "number" && unit ? `${item} ${unit}` : String(item);
+    }).join("、");
+    rows.push(factRow(label, preference, compare[operator] + text));
+  }
+
+  return (
+    <section aria-labelledby="spec-attributes-heading" className="rounded-lg border bg-[var(--paper)] px-3 py-2.5">
+      <h4 id="spec-attributes-heading" className="text-xs font-semibold">商品属性</h4>
+      {rows.length > 0 && <SpecRows rows={rows} />}
+      {missing.length > 0 && (
+        <p className="mt-1.5 text-[11px] leading-5 text-[var(--muted-foreground)]">
+          可补充：{missing.join("、")}
+        </p>
+      )}
+    </section>
+  );
 }
 
 export function PurchaseSpecPanel({ snapshot, tasks, task, selection, busy, onSelect, onRestore }: {
@@ -114,6 +185,7 @@ export function PurchaseSpecPanel({ snapshot, tasks, task, selection, busy, onSe
   const latest = task?.versions[0];
   const viewed = task?.versions.find(({ version }) => version === viewVersion);
   const displayed = viewed ?? (selection ? latest : snapshot?.version ? snapshot : undefined);
+  const extraRows = displayed ? additionalRows(displayed.spec) : [];
   const selectedTask = tasks.find(({ id }) => id === (selection ?? snapshot?.purchase_task_id));
   const selectValue = selection === undefined ? "current" : selection ?? "new";
 
@@ -169,21 +241,13 @@ export function PurchaseSpecPanel({ snapshot, tasks, task, selection, busy, onSe
           )
         )}
         {displayed ? (
-          <dl className="divide-y" aria-live="polite">
-            {specRows(displayed.spec).map(({ label, text, tag }, index) => (
-              <div key={index} className="grid grid-cols-[4.25rem_minmax(0,1fr)] gap-2 py-2 text-xs leading-5">
-                <dt className="text-[var(--muted-foreground)]">{label}</dt>
-                <dd className="min-w-0 break-words font-medium">
-                  {text}
-                  {tag && (
-                    <span className="ml-1.5 inline-block whitespace-nowrap text-[10px] font-normal text-[var(--muted-foreground)]">
-                      {tag}
-                    </span>
-                  )}
-                </dd>
-              </div>
-            ))}
-          </dl>
+          <div className="space-y-2" aria-live="polite">
+            <SpecRows rows={specRows(displayed.spec)} />
+            {displayed.spec.attributes && Object.keys(displayed.spec.attributes).length > 0 && (
+              <CategoryAttributes attributes={displayed.spec.attributes} />
+            )}
+            {extraRows.length > 0 && <SpecRows rows={extraRows} />}
+          </div>
         ) : (
           <p className="text-xs leading-5 text-[var(--muted-foreground)]">
             {selection ? "正在读取采购需求…" : "说说想买什么、预算和用途，已保存的需求会显示在这里。"}

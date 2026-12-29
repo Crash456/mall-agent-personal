@@ -26,6 +26,7 @@ class ProductSnapshot(BaseModel):
     name: str
     price: int = Field(ge=0)
     stock: int = Field(ge=0)
+    category_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ShoppingActivity(BaseModel):
