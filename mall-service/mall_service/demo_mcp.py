@@ -4,10 +4,11 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel
 
+from mall_service.models.cart import Cart
 from mall_service.models.order import ConfirmOrder, Order
 from mall_service.models.product import Product
 from mall_service.repositories.order_repository import OrderError, order_repository
-from mall_service.services import catalog
+from mall_service.services import cart, catalog
 
 demo_mcp = MCPServer(
     "mall-service",
@@ -19,6 +20,12 @@ demo_mcp = MCPServer(
 
 class ProductSearchResult(BaseModel):
     products: list[Product]
+
+
+@demo_mcp.tool()
+def get_cart() -> Cart:
+    """读取教学用模拟购物车，供导购参考。"""
+    return cart.get_cart()
 
 
 @demo_mcp.tool()

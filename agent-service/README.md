@@ -1,6 +1,6 @@
 # Agent Service
 
-电商 Agent 本体，使用 OpenAI Agents SDK 负责对话编排和工具调用，并通过 HTTP 与 `mall-service` 交互。
+电商 Agent 本体，使用 OpenAI Agents SDK 负责对话编排和工具调用。`experiment/agent-mcp` 分支通过 MCP Streamable HTTP 查询商城数据。
 
 ## 启动
 
@@ -45,4 +45,10 @@ Agent 提示词统一放在 `prompts/` 目录。导购使用 `prompts/shopping-a
 
 历史由本地 Agent 服务共享。部署给多个用户前，需要为对话接入身份认证和权限校验。
 
-Agent 当前可调用 `search_products` 和 `get_product_inventory` 两个商城工具。
+## 对比 MCP 调用
+
+本分支在每轮对话中连接 `${AGENT_MALL_SERVICE_URL}/mcp/`，默认是 `http://127.0.0.1:8002/mcp/`。运行 `make dev` 后，在 `/chat` 发送「预算 9500 元，参考我的购物车推荐一台笔记本」，再追问「它还有货吗？」。
+
+Agent 日志会显示 `Mall MCP connected`、`tools/list` 和 `tools/call`。在 HTTP 基线分支上，同样的商城查询对应 `/api/v1/cart`、`/api/v1/products` 和商品详情的 GET 请求。
+
+`prepare_order` 通过 MCP 核对库存和价格，再生成确认卡。页面确认订单和支付仍使用商城 REST API。

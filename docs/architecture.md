@@ -2,7 +2,7 @@
 
 ## 总览
 
-`mall-agent` 是一个本地优先的三服务项目。浏览器访问 Next.js 应用；用户与 Agent 对话时，请求进入 `agent-service`，Agent 再通过 HTTP 工具调用 `mall-service`。
+`mall-agent` 是一个本地优先的三服务项目。浏览器通过 Next.js 把对话转发给 `agent-service`。本实验分支的 Agent 通过 MCP Streamable HTTP 调用 `mall-service`。
 
 ```text
 Browser
@@ -40,20 +40,20 @@ Browser
 - `POST /api/v1/chat` 执行一次 Agent Run，成功后保存本轮消息。
 - `POST /api/v1/chat/stream` 流式执行同一流程，Next.js 将 SSE 正文逐段转发给 `/chat`。
 - `GET /api/v1/conversations` 和 `GET /api/v1/conversations/{conversation_id}` 查询 SQLite 中的对话。
-- 商品查询与库存查询通过 `mall-service` 的 HTTP API 完成。
+- `experiment/agent-mcp` 分支通过 `mall-service` 的 MCP 工具读取购物车、商品与库存。
 - 没有 API Key 时进程仍可启动，便于本地骨架与网络链路自检。
 
 ### `mall-service`
 
-- `/api/v1` 提供模拟商品、库存和订单 HTTP API，供 Agent 和 Web 使用。
-- `/mcp/` 提供仅供本地 Demo 使用的 MCP Streamable HTTP 入口，由独立的 Python 客户端调用。
+- `/api/v1` 提供模拟商品、库存和订单 HTTP API，Web 在确认下单和支付时调用订单接口。
+- `/mcp/` 提供仅供本地 Demo 使用的 MCP Streamable HTTP 入口，供 Python Demo 客户端和本实验分支的 Agent 调用。
 - 商品目录来自内置模拟数据，订单存入 SQLite。HTTP 和 MCP 使用同一份订单数据计算可用库存。
 
 ## 关键数据流
 
 1. `/chat` 页面通过同源代理提交当前问题与会话 ID；`agent-service` 从 SQLite 读取最近 20 条历史，由 OpenAI Agents SDK 调用 DeepSeek。
-2. Agent 根据任务选择 `search_products` 或 `get_product_inventory` 工具。
-3. 工具向 `mall-service` 发起 HTTP 请求。
+2. Agent 根据任务选择 `get_cart`、`search_products`、`get_product_inventory` 或 `prepare_order`。
+3. Agent 通过 `/mcp/` 调用商城查询工具，并将返回结果转换为导购工具和页面所用的数据。
 4. Agent 使用工具结果生成最终回复，服务将本轮问答写入 SQLite。
 5. `/status` 独立探测三个服务，不依赖 Agent Run 是否发生。
 

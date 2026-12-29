@@ -16,6 +16,7 @@ from openai.types.responses import (
 
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
 from agent_service.models.chat import ChatRequest, OrderPreview, ShoppingActivity, ShoppingTool
+from agent_service.services.mall_mcp import mall_mcp_session
 from agent_service.tools.mall_tools import (
     ShoppingContext,
     get_cart,
@@ -91,8 +92,12 @@ def model_client(settings: Settings) -> AsyncOpenAI:
 
 async def run_agent(request: ChatRequest, settings: Settings) -> AgentReply:
     config = settings.model
-    context = ShoppingContext()
-    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
+    async with (
+        model_client(settings) as client,
+        asyncio.timeout(config.timeout_seconds),
+        mall_mcp_session(settings.mall_service_url) as mall_client,
+    ):
+        context = ShoppingContext(mall_client=mall_client)
         result = await Runner.run(
             build_agent(config, client),
             input=list(agent_input(request)),
@@ -107,8 +112,12 @@ async def stream_agent(
     request: ChatRequest, settings: Settings
 ) -> AsyncIterator[TextDelta | AgentStep | AgentReply]:
     config = settings.model
-    context = ShoppingContext()
-    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
+    async with (
+        model_client(settings) as client,
+        asyncio.timeout(config.timeout_seconds),
+        mall_mcp_session(settings.mall_service_url) as mall_client,
+    ):
+        context = ShoppingContext(mall_client=mall_client)
         result = Runner.run_streamed(
             build_agent(config, client),
             input=list(agent_input(request)),

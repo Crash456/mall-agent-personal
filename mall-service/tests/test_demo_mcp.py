@@ -40,12 +40,14 @@ def test_demo_mcp_shares_inventory_and_orders_with_http(monkeypatch, tmp_path) -
         )
         assert notification.status_code == 202
         assert {tool["name"] for tool in rpc("tools/list")["tools"]} == {
+            "get_cart",
             "search_products",
             "get_product",
             "get_order",
             "confirm_order",
             "pay_order",
         }
+        assert call_tool("get_cart", {})["structuredContent"] == client.get("/api/v1/cart").json()
 
         filters = {"max_price": 9000, "keyword": " nb-xp14 "}
         products = call_tool("search_products", filters)["structuredContent"]["products"]

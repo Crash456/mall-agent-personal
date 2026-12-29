@@ -12,7 +12,7 @@ python -m uvicorn mall_service.main:app --reload --port 8002 --app-dir mall-serv
 
 接口文档位于 `http://127.0.0.1:8002/docs`。
 
-Web 和 `agent-service` 使用 `/api/v1` 下的 HTTP 接口。
+Web 通过 `/api/v1` 查询订单、确认下单和支付。本实验分支的 Agent 通过 `/mcp/` 查询商城数据。
 
 - `GET /api/v1/health`
 - `GET /api/v1/cart`（只读模拟购物车，供 Agent 推荐时参考）
@@ -38,6 +38,7 @@ python mall-service/examples/mcp_client.py --full
 
 | MCP 工具 | 参数 | 操作 |
 | --- | --- | --- |
+| `get_cart` | 无 | 查询模拟购物车 |
 | `search_products` | `max_price`、`keyword`，均可省略 | 搜索模拟商品 |
 | `get_product` | `sku` | 查询商品和可用库存 |
 | `get_order` | `order_id` | 查询模拟订单 |
