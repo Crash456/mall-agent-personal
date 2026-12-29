@@ -68,6 +68,8 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
         rpc = initialize(client)
         assert {tool["name"] for tool in rpc("tools/list")["tools"]} == {
             "get_cart",
+            "get_user_orders",
+            "get_browsing_history",
             "search_products",
             "get_product",
             "get_order",

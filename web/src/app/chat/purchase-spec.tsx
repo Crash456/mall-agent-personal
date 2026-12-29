@@ -18,15 +18,19 @@ type Budget = {
   max_price: Fact<number> | null;
 };
 type AttributeValue = string | number | boolean;
+type AttributeCondition = {
+  operator: "eq" | "gt" | "gte" | "lt" | "lte" | "contains" | "one_of" | "exclude";
+  value: AttributeValue | AttributeValue[];
+};
 type SpecAttribute = {
   label: string;
   unit: string | null;
-  preference: Fact<{
-    operator: "eq" | "gte" | "lte" | "contains" | "one_of" | "exclude";
-    value: AttributeValue | AttributeValue[];
-  }> | null;
+  preference: Fact<AttributeCondition> | null;
 };
+type RequirementBasis = { kind: string; evidence: string };
 type PurchaseSpec = {
+  recommendation_requirements?: Record<string, RequirementBasis>;
+  candidate_product_ids?: string[] | null;
   category: Fact<string> | null;
   attributes?: Record<string, SpecAttribute>;
   budget: Budget;
@@ -54,7 +58,16 @@ export type PurchaseTask = { id: string; title: string; current_version: number 
 export type PurchaseTaskDetail = PurchaseTask & { versions: { version: number; spec: PurchaseSpec }[] };
 
 type SpecRow = { label: string; text: string; tag?: string };
-const compare = { eq: "", gte: "至少 ", lte: "至多 ", contains: "包含 ", one_of: "任选 ", exclude: "排除 " };
+const compare = { eq: "", gt: "大于 ", lt: "小于 ", gte: "至少 ", lte: "至多 ", contains: "包含 ", one_of: "任选 ", exclude: "排除 " };
+
+export function formatAttributeCondition({ operator, value }: AttributeCondition, unit?: string | null) {
+  const values = Array.isArray(value) ? value : [value];
+  const text = values.map((item) => {
+    if (typeof item === "boolean") return item ? "需要" : "不需要";
+    return typeof item === "number" && unit ? `${item} ${unit}` : String(item);
+  }).join("、");
+  return compare[operator] + text;
+}
 
 function factRow<T>(label: string, fact: Fact<T>, text: string): SpecRow {
   const tag = fact.origin === "inferred" ? "待确认" : fact.constraint === "hard" ? "必须满足" : undefined;
@@ -80,10 +93,17 @@ function budgetRows(budget: Budget): SpecRow[] {
 }
 
 function specRows(spec: PurchaseSpec): SpecRow[] {
-  const rows = [spec.category
+  const rows: SpecRow[] = [spec.category
     ? factRow("商品品类", spec.category, spec.category.value)
-    : { label: "商品品类", text: "未说明" }, ...budgetRows(spec.budget)];
-  if (spec.use_cases.length) {
+    : { label: "商品品类", text: "未说明" }, ...(spec.recommendation_requirements?.budget?.kind === "unlimited"
+    ? [{ label: "预算", text: "不限" }]
+    : budgetRows(spec.budget))];
+  if (spec.candidate_product_ids?.length) {
+    rows.push({ label: "候选范围", text: spec.candidate_product_ids.join("、"), tag: "必须满足" });
+  }
+  if (spec.recommendation_requirements?.use_cases?.kind === "unlimited") {
+    rows.push({ label: "使用场景", text: "不限" });
+  } else if (spec.use_cases.length) {
     for (const item of spec.use_cases) {
       rows.push(factRow(item.value.priority === "primary" ? "主要用途" : "次要用途", item, item.value.scenario));
     }
@@ -109,7 +129,8 @@ function additionalRows(spec: PurchaseSpec): SpecRow[] {
   for (const item of spec.requirements) {
     const { attribute, operator, value, unit } = item.value;
     const display = typeof value === "boolean" ? (value ? "需要" : "不需要") : String(value);
-    rows.push(factRow(attribute, item, compare[operator] + display + (unit ? " " + unit : "")));
+    const label = attribute === "product_model" ? "商品型号" : attribute;
+    rows.push(factRow(label, item, compare[operator] + display + (unit ? " " + unit : "")));
   }
   if (spec.priorities.length) {
     rows.push({ label: "取舍顺序", text: spec.priorities.map((item) => item.value).join(" → ") });
@@ -142,21 +163,26 @@ function SpecRows({ rows }: { rows: SpecRow[] }) {
   );
 }
 
-function CategoryAttributes({ attributes }: { attributes: Record<string, SpecAttribute> }) {
+function CategoryAttributes({ attributes, requirements }: {
+  attributes: Record<string, SpecAttribute>;
+  requirements?: Record<string, RequirementBasis>;
+}) {
   const rows: SpecRow[] = [];
   const missing: string[] = [];
-  for (const { label, unit, preference } of Object.values(attributes)) {
+  for (const [key, { label, unit, preference }] of Object.entries(attributes)) {
+    if (requirements?.[key]?.kind === "unlimited") {
+      rows.push({ label, text: "不限" });
+      continue;
+    }
+    if (requirements?.[key]?.kind === "unclear") {
+      rows.push({ label, text: "待确认" });
+      continue;
+    }
     if (!preference) {
       missing.push(label);
       continue;
     }
-    const { operator, value } = preference.value;
-    const values = Array.isArray(value) ? value : [value];
-    const text = values.map((item) => {
-      if (typeof item === "boolean") return item ? "需要" : "不需要";
-      return typeof item === "number" && unit ? `${item} ${unit}` : String(item);
-    }).join("、");
-    rows.push(factRow(label, preference, compare[operator] + text));
+    rows.push(factRow(label, preference, formatAttributeCondition(preference.value, unit)));
   }
 
   return (
@@ -244,7 +270,7 @@ export function PurchaseSpecPanel({ snapshot, tasks, task, selection, busy, onSe
           <div className="space-y-2" aria-live="polite">
             <SpecRows rows={specRows(displayed.spec)} />
             {displayed.spec.attributes && Object.keys(displayed.spec.attributes).length > 0 && (
-              <CategoryAttributes attributes={displayed.spec.attributes} />
+              <CategoryAttributes attributes={displayed.spec.attributes} requirements={displayed.spec.recommendation_requirements} />
             )}
             {extraRows.length > 0 && <SpecRows rows={extraRows} />}
           </div>

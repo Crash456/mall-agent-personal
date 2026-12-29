@@ -27,7 +27,8 @@ import {
   type PurchaseTask,
   type PurchaseTaskDetail,
 } from "./purchase-spec";
-import { ShoppingResults } from "./shopping-results";
+import { RecommendationPlanPanel, type RecommendationPlan } from "./recommendation-plan";
+import { ShoppingResults, type AgentHealth } from "./shopping-results";
 
 type ChatMessage = {
   role: "user" | "assistant";
@@ -46,7 +47,11 @@ type ConversationSummary = {
   last_message?: string;
   message_count?: number;
 };
-type ConversationDetail = ConversationSummary & { messages: ChatMessage[] };
+type ConversationDetail = ConversationSummary & {
+  messages: ChatMessage[];
+  user_id: string;
+  recommendation_plans?: RecommendationPlan[];
+};
 
 const panes = [
   { key: "history", label: "对话记录", icon: History },
@@ -60,6 +65,7 @@ const conversationDate = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
   minute: "2-digit",
 });
+const DEMO_USER_ID = "demo_001";
 const MESSAGE_LIMIT = 4_000;
 const suggestions = [
   "帮我找一台 9000 元以内的笔记本",
@@ -77,10 +83,22 @@ async function fetchChatJson<T>(path: string, errorMessage: string, init?: Reque
   return payload as T;
 }
 
+function syncConversationUrl(conversationId: string | null) {
+  const url = new URL(window.location.href);
+  if (conversationId) {
+    url.searchParams.set("conversation", conversationId);
+  } else {
+    url.searchParams.delete("conversation");
+  }
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+}
+
 export function ShoppingChat({ initialConversationId }: { initialConversationId: string | null }) {
   const [pane, setPane] = useState<(typeof panes)[number]["key"]>("messages");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [userId, setUserId] = useState(DEMO_USER_ID);
+  const [agentHealth, setAgentHealth] = useState<AgentHealth | null>();
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [openingId, setOpeningId] = useState(initialConversationId);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -90,6 +108,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const [mallTransport, setMallTransport] = useState<MallTransport>("rest");
   const [pending, setPending] = useState("");
   const [pendingAccepted, setPendingAccepted] = useState(false);
+  const [plans, setPlans] = useState<RecommendationPlan[]>([]);
   const [tasks, setTasks] = useState<PurchaseTask[]>([]);
   const [taskSelection, setTaskSelection] = useState<string | null | undefined>();
   const [taskDetail, setTaskDetail] = useState<PurchaseTaskDetail>();
@@ -109,6 +128,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   } | null>(null);
   const snapshot = messages.findLast((message) => message.purchase_spec)?.purchase_spec;
   const taskId = taskSelection === undefined ? snapshot?.purchase_task_id : taskSelection;
+  const plan = plans.find((item) => item.spec.purchase_task_id === taskId);
 
   useEffect(() => {
     if (transcript.current) {
@@ -117,6 +137,17 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   }, [messages, pending, streamedReply, streamedSteps, pane]);
 
   useEffect(() => () => activeStream.current?.abort(), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchChatJson<AgentHealth>("/health", "无法读取模型配置。", { signal: controller.signal })
+      .then((health) => {
+        if (!controller.signal.aborted) setAgentHealth(health);
+      }).catch(() => {
+        if (!controller.signal.aborted) setAgentHealth(null);
+      });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -176,8 +207,11 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
       { signal: controller.signal },
     ).then((conversation) => {
       if (controller.signal.aborted) return;
+      syncConversationUrl(conversation.id);
       setConversationId(conversation.id);
+      setUserId(conversation.user_id);
       setMessages(conversation.messages);
+      setPlans(conversation.recommendation_plans ?? []);
       setTaskSelection(undefined);
       lastAttempt.current = null;
       if (conversationId !== openingId) setDraft("");
@@ -197,8 +231,11 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   }
 
   function newChat() {
+    syncConversationUrl(null);
     setConversationId(null);
+    setUserId(DEMO_USER_ID);
     setMessages([]);
+    setPlans([]);
     setTaskSelection(undefined);
     lastAttempt.current = null;
     setDraft("");
@@ -244,6 +281,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         {
           message,
           conversation_id: conversationId,
+          user_id: conversationId ? undefined : userId,
           expected_message_count: conversationId ? messages.length : undefined,
           mall_transport: mallTransport,
           purchase_task_id: attempt.taskId,
@@ -253,7 +291,11 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         {
           onDelta: (text, replace) => setStreamedReply((previous) => replace ? text : previous + text),
           onStep: (step) => setStreamedSteps((previous) => [...previous, step]),
+          onPlan: (item) => setPlans((previous) => [
+            item, ...previous.filter((plan) => plan.plan_id !== item.plan_id),
+          ]),
           onSpec: (saved) => {
+            syncConversationUrl(saved.conversation_id);
             setConversationId(saved.conversation_id);
             setPendingAccepted(true);
             setTaskSelection(undefined);
@@ -310,6 +352,9 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const latestShoppingMessage = taskSelection === undefined
     ? messages.findLast((message, index) => {
       if (!message.shopping_activity?.length && !message.order_preview) return false;
+      if (plan?.status === "cancelled" && message.shopping_activity?.some((item) => item.name === "search_products")) {
+        return false;
+      }
       const from = messages[index - 1]?.purchase_spec;
       return from?.purchase_task_id === snapshot?.purchase_task_id && from?.version === snapshot?.version;
     })
@@ -359,7 +404,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         ))}
       </nav>
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[13.5rem_minmax(0,1fr)_18.75rem] xl:grid-cols-[16rem_minmax(0,1fr)_21rem] 2xl:grid-cols-[18rem_minmax(0,1fr)_24rem]">
+      <main className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[13.5rem_minmax(0,1fr)_18.75rem] xl:grid-cols-[16rem_minmax(0,1fr)_23rem] 2xl:grid-cols-[18rem_minmax(0,1fr)_27rem]">
         <aside
           id="chat-history"
           aria-labelledby="chat-history-heading"
@@ -613,17 +658,33 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
                 <Send aria-hidden="true" /> 发送
               </Button>
             </div>
-            <p className="mt-2 text-center text-[11px] text-[var(--muted-foreground)]">价格、库存及下单均为教学模拟</p>
+            <p className="mt-2 text-center text-[11px] text-[var(--muted-foreground)]">模拟用户 {userId}
+              {conversationId && (
+                <a
+                  href={`/api/agent/conversations/${encodeURIComponent(conversationId)}`}
+                  className="ml-2 underline underline-offset-2"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  查看会话执行记录
+                </a>
+              )}
+            </p>
           </form>
         </section>
         <ShoppingResults
           activity={latestShoppingMessage?.shopping_activity}
           preview={latestShoppingMessage?.order_preview}
+          agentHealth={agentHealth}
+          userId={userId}
           busy={busy}
           visible={pane === "results"}
           onPrompt={usePrompt}
           preferredBudget={snapshot?.spec.budget.currency === "CNY"
             ? snapshot.spec.budget.preferred_range?.value : undefined}
+          recommendationPlan={plan && (
+            <RecommendationPlanPanel plan={plan} activeStep={streamedSteps.at(-1)} />
+          )}
           purchaseSpec={
             <>
               <PurchaseSpecPanel

@@ -138,6 +138,17 @@ cd ../web
 npm run dev
 ```
 
+## 两轮商品推荐 Plan 演示
+
+使用已有的 `DEEPSEEK_API_KEY`，在仓库根目录运行 `make dev`。固定教学数据随 mall-service 启动自动加载，定义见 [推荐演示数据](mall-service/mall_service/seed/recommendation.py)。历史订单和浏览记录按用户读取，无记录时返回空列表。
+
+1. 打开 <http://127.0.0.1:3000/chat>，点击「新对话」。输入区下方会显示「模拟用户 demo_001」。
+2. 发送「我想换台笔记本，只从我最近看过的那几台里选，内存要比上一台大。主要用来写代码，重量无所谓。」本轮会查历史订单和浏览记录，只追问预算。
+3. 在同一个会话发送「最多 8,000 元。」Agent 会复用历史查询，完成预算追问步骤，然后搜索并推荐「轻行 14 Pro」。
+4. 在右侧「采购需求与候选」查看推荐 Plan 的目标、Checkpoint 逐项依据、两轮执行步骤和 Context 查询状态。展开「Tool 调用记录」可核对真实请求参数。在「采购需求 SPEC」下可通过「查看历史版本」切换快照。点击输入区下方的「查看会话执行记录」，返回 JSON 中的 `recommendation_plans` 包含 `plan_id`、`spec`、`checkpoints`、`steps` 和 `context.tool_calls`。工具记录按调用顺序保存请求路径、参数和实际结果，使用 `turn_id` 对应两轮输入。
+
+也可读取 `GET /api/v1/conversations/{conversation_id}` 和 `GET /api/v1/purchase-tasks/{purchase_task_id}`。浏览器直连端口为 Agent 的 8001。再次复验时点击「新对话」，新会话会独立创建 Plan。
+
 ## Agent 接口
 
 `POST /api/v1/chat` 使用 OpenAI Agents SDK 调用 DeepSeek，并可通过模拟商城查询商品和库存。`message` 为当前问题。首次发送成功后返回 `conversation_id`，续聊时传回该 ID。

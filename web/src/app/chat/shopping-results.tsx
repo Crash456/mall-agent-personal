@@ -1,4 +1,4 @@
-import { ArrowUpRight, Database, LayoutList, ShoppingBag, Smartphone } from "lucide-react";
+import { ArrowUpRight, Bot, Cpu, Database, ShoppingBag, Smartphone } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ProductVisual } from "@/components/demo/product-visual";
@@ -8,14 +8,21 @@ import { cn } from "@/lib/utils";
 
 import { chatStepLabels, type ShoppingActivity } from "./chat-stream";
 
-export function ShoppingResults({ activity, preview, busy, visible, onPrompt, purchaseSpec, preferredBudget }: {
+export type AgentHealth = { model: string; configured: boolean };
+
+export function ShoppingResults({
+  activity, preview, busy, visible, onPrompt, purchaseSpec, recommendationPlan, preferredBudget, agentHealth, userId,
+}: {
   activity?: ShoppingActivity[];
   preview?: OrderPreview;
   busy: boolean;
   visible: boolean;
   onPrompt: (prompt: string) => void;
   purchaseSpec: ReactNode;
+  recommendationPlan?: ReactNode;
   preferredBudget?: { min: number; max: number };
+  agentHealth: AgentHealth | null | undefined;
+  userId: string;
 }) {
   const latest = activity?.at(-1);
   const products = latest?.products ?? [];
@@ -31,13 +38,15 @@ export function ShoppingResults({ activity, preview, busy, visible, onPrompt, pu
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-5 xl:px-6">
         <div>
-          <h2 id="chat-results-heading" className="text-sm font-semibold">采购与选品</h2>
+          <h2 id="chat-results-heading" className="text-sm font-semibold">采购需求与候选</h2>
+          <p className="mt-1 text-xs text-[var(--muted-foreground)]">SPEC 先保存，再用于选品</p>
         </div>
         <span className="grid size-9 place-items-center rounded-xl border bg-[var(--surface)] text-[var(--violet-strong)]">
-          <LayoutList className="size-4" aria-hidden="true" />
+          <Bot className="size-4" aria-hidden="true" />
         </span>
       </div>
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 xl:px-6">
+        {recommendationPlan}
         {purchaseSpec}
         <section aria-labelledby="chat-products-heading">
           <div className="mb-3 flex items-start justify-between gap-2">
@@ -129,29 +138,44 @@ export function ShoppingResults({ activity, preview, busy, visible, onPrompt, pu
           )}
         </section>
 
-        <section aria-labelledby="chat-activity-heading">
-          <h3 id="chat-activity-heading" className="mb-3 text-sm font-semibold">最近业务调用</h3>
-          {activity?.length ? (
-            <ul className="space-y-2">
-              {activity.slice().reverse().map((entry, index) => (
-                <li key={index} className="flex items-start gap-2.5 rounded-xl border bg-[var(--surface)] px-3 py-2.5">
-                  <Database className="mt-0.5 size-4 shrink-0 text-[var(--blue)]" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium">{chatStepLabels[entry.name]}</p>
-                    <p className="mt-1 text-xs leading-5 text-[var(--muted-foreground)]">
-                      {entry.name === "search_products"
-                        ? `找到 ${entry.products.length} 款商品`
-                        : entry.products[0]?.name}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-xs text-[var(--muted-foreground)]">暂无业务调用记录</p>
-          )}
-        </section>
+        {Boolean(activity?.length || !recommendationPlan) && (
+          <section aria-labelledby="chat-activity-heading">
+            <h3 id="chat-activity-heading" className="mb-3 text-sm font-semibold">最近商品操作</h3>
+            {activity?.length ? (
+              <ul className="space-y-2">
+                {activity.slice().reverse().map((entry, index) => (
+                  <li key={index} className="flex items-start gap-2.5 rounded-xl border bg-[var(--surface)] px-3 py-2.5">
+                    <Database className="mt-0.5 size-4 shrink-0 text-[var(--blue)]" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium">{chatStepLabels[entry.name]}</p>
+                      <p className="mt-1 text-xs leading-5 text-[var(--muted-foreground)]">
+                        {entry.name === "search_products"
+                          ? `找到 ${entry.products.length} 款商品`
+                          : entry.products[0]?.name}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-[var(--muted-foreground)]">暂无商品操作记录</p>
+            )}
+          </section>
+        )}
       </div>
+      <footer className="shrink-0 space-y-1.5 border-t px-5 py-3 xl:px-6">
+        <div aria-live="polite" className="flex items-start gap-2 rounded-xl border bg-[var(--surface)] px-3 py-2.5 text-xs leading-5">
+          <Cpu className="mt-0.5 size-4 shrink-0 text-[var(--blue)]" aria-hidden="true" />
+          <p className="min-w-0 flex-1 break-words font-medium">{agentHealth ? `DeepSeek / ${agentHealth.model}` : "Agent 模型"}</p>
+          <p className="shrink-0 text-[var(--muted-foreground)]">
+            {agentHealth ? (agentHealth.configured ? "已配置" : "未配置") : agentHealth === null ? "状态不可用" : "正在检查"}
+          </p>
+        </div>
+        <p className="flex items-start gap-1.5 px-1 text-[11px] leading-4 text-[var(--muted-foreground)]">
+          <Database className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+          <span>模拟用户 {userId} · Plan、SPEC 和 Tool 记录保存在 SQLite</span>
+        </p>
+      </footer>
     </aside>
   );
 }

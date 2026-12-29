@@ -3,7 +3,7 @@ import json
 from typing import Literal
 
 import httpx
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, InternalServerError
 
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
 from agent_service.models.catalog import CatalogCategory
@@ -24,6 +24,7 @@ CATEGORY_PROMPT_PATH = SERVICE_DIR / "prompts" / "purchase-category.md"
 
 class CategoryDecision(SpecModel):
     action: Literal["keep", "choose", "clear"]
+    intent: Literal["recommend", "lookup", "cancel", "other"] = "other"
     category_id: ShortText | None = None
     category_name: ShortText | None = None
 
@@ -50,17 +51,22 @@ async def model_json(
     max_tokens: int,
 ) -> str:
     extra_body = {key: value for key, value in config.extra_body.items() if key != "max_tokens"}
-    for _ in range(2):
-        response = await client.chat.completions.create(
-            model=config.name,
-            messages=[
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
-            ],
-            response_format={"type": "json_object"},
-            max_tokens=max_tokens,
-            extra_body=extra_body,
-        )
+    for attempt in range(2):
+        try:
+            response = await client.chat.completions.create(
+                model=config.name,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
+                ],
+                response_format={"type": "json_object"},
+                max_tokens=max_tokens,
+                extra_body=extra_body,
+            )
+        except InternalServerError:
+            if attempt:
+                raise
+            continue
         content = response.choices[0].message.content if response.choices else None
         if content and content.strip():
             return content
@@ -98,6 +104,8 @@ async def extract_spec(
                 min(config.max_tokens, 512),
             )
         )
+        if decision.intent in ("lookup", "cancel"):
+            return PurchaseSpecPatch(shopping_intent=decision.intent)
         category = existing
         category_name = previous_name
         if decision.action == "clear":
@@ -107,7 +115,7 @@ async def extract_spec(
                 categories, decision.category_name
             )
             category_name = category.name if category else decision.category_name
-            if category and existing and category.id == existing.id:
+            if category and existing and category.id == existing.id and previous_name:
                 category_name = previous_name
             if not category_name:
                 category, category_name = existing, previous_name
@@ -125,7 +133,7 @@ async def extract_spec(
         category_changed |= category is None and category_name != previous_name
         baseline = previous.model_dump(mode="json", exclude_none=True)
         if category_changed and previous.category:
-            baseline.update({"attributes": {}, "requirements": []})
+            baseline = PurchaseSpec().model_dump(mode="json", exclude_none=True)
         raw = PurchaseSpecPatch.model_validate_json(
             await model_json(
                 client,
@@ -146,10 +154,11 @@ async def extract_spec(
         updates = {
             key: getattr(raw, key)
             for key in raw.model_fields_set
-            if key not in ("category", "category_schema")
+            if key not in ("category", "category_schema", "shopping_intent")
         }
         updates["category_schema"] = schema
-        if category_changed or category_name != previous_name:
+        updates["shopping_intent"] = decision.intent
+        if category_changed or category_name != previous_name or decision.action == "choose":
             updates["category"] = (
                 FactInput(value=category_name, constraint="hard") if category_name else None
             )

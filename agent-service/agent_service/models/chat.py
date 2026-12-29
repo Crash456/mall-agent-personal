@@ -4,6 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, StringConstraints
 
 from agent_service.models.purchase_spec import PurchaseSpecSnapshot
+from agent_service.models.recommendation import RecommendationPlan
 
 HISTORY_LIMIT = 20
 ShoppingTool = Literal["search_products", "get_product_inventory", "prepare_order"]
@@ -51,6 +52,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
     expected_message_count: int | None = Field(default=None, ge=0)
     mall_transport: MallTransport = "rest"
+    user_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")] | None = None
     purchase_task_id: str | None = Field(default=None, min_length=1, max_length=64)
     restore_version: int | None = Field(default=None, gt=0)
     turn_id: UUID | None = None
@@ -76,3 +78,5 @@ class ConversationSummary(BaseModel):
 
 class ConversationDetail(ConversationSummary):
     messages: list[ChatMessage]
+    user_id: str
+    recommendation_plans: list[RecommendationPlan] = Field(default_factory=list)

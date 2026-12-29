@@ -1,4 +1,5 @@
 from mall_service.models.product import Product
+from mall_service.seed.recommendation import PRODUCTS
 
 _PRODUCTS = [
     Product(
@@ -83,8 +84,8 @@ _PRODUCTS = [
 
 
 def list_all() -> list[Product]:
-    return list(_PRODUCTS)
+    return [*_PRODUCTS, *PRODUCTS]
 
 
 def get(sku: str) -> Product | None:
-    return next((product for product in _PRODUCTS if product.sku == sku), None)
+    return next((product for product in list_all() if product.sku == sku), None)

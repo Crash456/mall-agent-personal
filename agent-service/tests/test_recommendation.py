@@ -1,0 +1,210 @@
+import asyncio
+
+import httpx
+import pytest
+
+from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch, PurchaseSpecSnapshot
+from agent_service.models.recommendation import (
+    PlanCheckpoint,
+    PlanContext,
+    RecommendationPlan,
+)
+from agent_service.services.mall_client import MallClient
+from agent_service.tools.mall_tools import (
+    SearchCheckpointRequired,
+    ShoppingContext,
+    search_products,
+)
+from agent_service.workflows.recommendation import (
+    apply_requirements,
+    call_tool,
+    check_spec,
+    parse_budget_update,
+)
+
+
+@pytest.mark.parametrize("message", ["我的预算 8k", "预算改成 0.8 万元"])
+def test_direct_budget_revision_replaces_previous_cap(message: str) -> None:
+    previous = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({
+            "budget": {"max_price": 10000, "target_price": {"amount": 9800, "approximate": True}}
+        }),
+        "最多 10000 元",
+        "session:0",
+    )
+    patch = parse_budget_update(message, awaiting_budget=False)
+    assert patch is not None
+    spec = apply_requirements(previous, patch, message, "session:2")
+    budget = next(check for check in check_spec(spec, {}) if check.field == "budget")
+    assert budget.passed
+    assert budget.value == 8000
+    assert spec.budget.target_price is None
+    assert spec.budget.preferred_range is None
+    assert spec.recommendation_requirements["budget"].evidence == message
+
+
+def test_switching_to_an_approximate_budget_removes_previous_bounds() -> None:
+    initial = PurchaseSpecPatch.model_validate({"budget": {"min_price": 6000, "max_price": 8000}})
+    previous = apply_requirements(PurchaseSpec(), initial, "6000 到 8000 元", "session:0")
+    message = "预算改成 1w 左右"
+    patch = parse_budget_update(message, awaiting_budget=False)
+    assert patch
+    spec = apply_requirements(previous, patch, message, "session:2")
+    assert spec.budget.min_price is None
+    assert spec.budget.max_price is None
+    assert spec.budget.preferred_range.value.model_dump() == {"min": 8000, "max": 10500}
+
+
+def test_invalid_hard_attribute_remains_a_checkpoint_gap_until_corrected() -> None:
+    category = PurchaseSpecPatch.model_validate({
+        "category": {"value": "笔记本电脑"},
+        "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+            {"key": "ram_size", "label": "运行内存", "type": "number", "unit": "GB", "aliases": []},
+        ]},
+        "budget": {"max_price": 8000},
+        "use_cases": [{"value": {"scenario": "写代码"}}],
+    })
+    bad = PurchaseSpecPatch.model_validate({
+        "attributes": {"ram_size": {"value": {"operator": "gte", "value": "32GB"}, "constraint": "hard"}},
+    })
+    good = PurchaseSpecPatch.model_validate({
+        "category_schema": category.category_schema,
+        "attributes": {"ram_size": {"value": {"operator": "gte", "value": 32}, "constraint": "hard"}},
+    })
+    before = apply_requirements(PurchaseSpec(), category, "买台笔记本写代码，最多8000元", "session:0")
+    pending = apply_requirements(before, bad, "至少 32 GB 内存", "session:2")
+    assert [item.field for item in check_spec(pending, {}) if not item.passed] == ["ram_size"]
+    assert pending.recommendation_requirements["ram_size"].evidence == "至少 32 GB 内存"
+    confirmed = apply_requirements(pending, good, "内存至少 32 GB", "session:4")
+    assert all(item.passed for item in check_spec(confirmed, {}))
+    assert confirmed.attributes["ram_size"].preference.value.value == 32
+
+
+@pytest.mark.parametrize("message", ["10000", "10K", "1 万元", "10,000 元"])
+def test_standalone_budget_amount_uses_pending_budget_context(message: str) -> None:
+    accepted = parse_budget_update(message, awaiting_budget=True)
+    assert accepted is not None and accepted.budget is not None
+    assert accepted.budget.max_price == 10000
+    assert parse_budget_update(message, awaiting_budget=False) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "target", "lower", "upper"),
+    [("9500左右", 9500, 7600, 9975), ("9000左右", 9000, 7200, 9450), ("预算约8k", 8000, 6400, 8400)],
+)
+def test_approximate_budget_passes_as_a_preference(message, target, lower, upper) -> None:
+    patch = parse_budget_update(message, awaiting_budget=False)
+    assert patch is not None
+    spec = apply_requirements(PurchaseSpec(), patch, message, "session:2")
+    budget = next(check for check in check_spec(spec, {}) if check.field == "budget")
+    assert budget.passed
+    assert budget.model_dump()["value"] == {
+        "target_price": target,
+        "preferred_range": {"min": lower, "max": upper},
+        "max_price": None,
+    }
+    assert spec.budget.max_price is None
+
+
+@pytest.mark.parametrize("message", ["最多 8k 左右", "预算 7k 到 8k", "预算再加一点"])
+def test_budget_normalization_leaves_non_exact_amounts_to_extractor(message: str) -> None:
+    assert parse_budget_update(message, awaiting_budget=True) is None
+
+
+def test_explicit_unlimited_weight_survives_an_extraction_omission() -> None:
+    spec = apply_requirements(
+        PurchaseSpec(), PurchaseSpecPatch(), "主要用来写代码，机身重量无所谓。", "session:0"
+    )
+    resumed = apply_requirements(spec, PurchaseSpecPatch(), "最多 8000 元。", "session:2")
+    weight = next(check for check in check_spec(resumed, {}) if check.field == "weight")
+    assert weight.state == "unlimited"
+    assert weight.passed
+    assert resumed.recommendation_requirements["weight"].evidence == "机身重量无所谓"
+
+    unknown = apply_requirements(
+        PurchaseSpec(), PurchaseSpecPatch(), "主要用来写代码，重量不能太重。", "session:0"
+    )
+    assert "weight" not in unknown.recommendation_requirements
+
+
+def test_laptop_checkpoint_needs_confirmed_primary_use_or_explicit_unlimited() -> None:
+    laptop = PurchaseSpec(category_id="laptop")
+    patch = PurchaseSpecPatch.model_validate({
+        "use_cases": [
+            {"value": {"scenario": "办公"}, "origin": "inferred"},
+            {"value": {"scenario": "游戏", "priority": "secondary"}},
+        ],
+    })
+    spec = apply_requirements(laptop, patch, "偶尔玩游戏", "session:0")
+    check = next(item for item in check_spec(spec, {}) if item.field == "use_cases")
+    assert not check.passed
+    assert check.state == "pending"
+
+    unlimited = PurchaseSpecPatch.model_validate({
+        "recommendation_requirements": {"use_cases": {"kind": "unlimited", "evidence": "用途不限"}},
+    })
+    spec = apply_requirements(spec, unlimited, "用途不限", "session:2")
+    check = next(item for item in check_spec(spec, {}) if item.field == "use_cases")
+    assert check.passed
+    assert check.state == "unlimited"
+    assert spec.use_cases == []
+
+    explicit = PurchaseSpecPatch.model_validate({"use_cases": [{"value": {"scenario": "写代码"}}]})
+    spec = apply_requirements(spec, explicit, "主要写代码", "session:4")
+    check = next(item for item in check_spec(spec, {}) if item.field == "use_cases")
+    assert check.passed
+    assert check.state == "confirmed"
+    assert "use_cases" not in spec.recommendation_requirements
+
+
+def test_search_rejects_missing_failed_and_stale_checkpoints_before_http() -> None:
+    requests: list[httpx.Request] = []
+
+    def mall(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    async def run() -> None:
+        snapshot = PurchaseSpecSnapshot(purchase_task_id="task", version=2)
+        plan = RecommendationPlan(
+            session_id="session",
+            spec=snapshot,
+            context=PlanContext(user_id="user", turn_id="turn", user_input="最多 8000 元"),
+        )
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(mall)
+        ) as client:
+            with pytest.raises(SearchCheckpointRequired):
+                await call_tool(search_products, ShoppingContext(mall=MallClient(rest=client)))
+            shopping = ShoppingContext(
+                mall=MallClient(rest=client),
+                plan=plan,
+                snapshot=snapshot,
+                spec=snapshot.spec,
+            )
+            with pytest.raises(SearchCheckpointRequired):
+                await call_tool(search_products, shopping)
+            plan.checkpoints.append(
+                PlanCheckpoint(
+                    turn_id="turn",
+                    purchase_task_id="task",
+                    spec_version=2,
+                    checks=[],
+                    unmet_requirements=["budget"],
+                    passed=False,
+                )
+            )
+            with pytest.raises(SearchCheckpointRequired):
+                await call_tool(search_products, shopping)
+            plan.checkpoints[-1] = plan.checkpoints[-1].model_copy(
+                update={"spec_version": 1, "passed": True, "unmet_requirements": []}
+            )
+            with pytest.raises(SearchCheckpointRequired):
+                await call_tool(search_products, shopping)
+            assert requests == []
+            plan.checkpoints[-1].spec_version = 2
+            assert await call_tool(search_products, shopping) == []
+            assert [request.url.path for request in requests] == ["/api/v1/products"]
+
+    asyncio.run(run())

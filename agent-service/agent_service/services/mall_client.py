@@ -31,12 +31,42 @@ class MallCatalogUnavailable(RuntimeError):
     pass
 
 
+type QueryValue = str | int | float | list[str]
+PRODUCTS_PATH = "/api/v1/products"
+
+
+def user_history_path(user_id: str, resource: str) -> str:
+    return f"/api/v1/users/{quote(user_id, safe='')}/{resource}"
+
+
+def product_search_parameters(
+    max_price: int | None,
+    keyword: str,
+    category_id: str | None,
+    product_ids: list[str] | None = None,
+    ram_gt: float | None = None,
+    ram_gte: float | None = None,
+) -> dict[str, QueryValue]:
+    return {
+        name: value
+        for name, value in (
+            ("keyword", keyword),
+            ("max_price", max_price),
+            ("category_id", category_id),
+            ("product_ids", product_ids),
+            ("ram_gt", ram_gt),
+            ("ram_gte", ram_gte),
+        )
+        if value is not None
+    }
+
+
 @dataclass(frozen=True)
 class MallClient:
     rest: httpx.AsyncClient | None = None
     mcp: Client | None = None
 
-    async def _request(self, name: str, path: str, arguments: dict[str, str | int]) -> Any:
+    async def _request(self, name: str, path: str, arguments: dict[str, QueryValue]) -> Any:
         if self.mcp is not None:
             logger.info("Mall MCP tools/call: %s", name)
             try:
@@ -73,15 +103,36 @@ class MallClient:
         )
 
     async def search_products(
-        self, max_price: int | None, keyword: str, category_id: str | None = None
+        self,
+        max_price: int | None,
+        keyword: str,
+        category_id: str | None = None,
+        *,
+        product_ids: list[str] | None = None,
+        ram_gt: float | None = None,
+        ram_gte: float | None = None,
     ) -> list[dict[str, Any]]:
-        params: dict[str, str | int] = {"keyword": keyword}
-        if max_price is not None:
-            params["max_price"] = max_price
-        if category_id is not None:
-            params["category_id"] = category_id
-        result = await self._request("search_products", "/api/v1/products", params)
+        params = product_search_parameters(
+            max_price, keyword, category_id, product_ids, ram_gt, ram_gte
+        )
+        result = await self._request("search_products", PRODUCTS_PATH, params)
         return result["products"] if self.mcp is not None else result
+
+    async def get_user_orders(self, user_id: str) -> list[dict[str, Any]]:
+        result = await self._request(
+            "get_user_orders",
+            user_history_path(user_id, "orders"),
+            {"user_id": user_id} if self.mcp else {},
+        )
+        return result["records"] if self.mcp is not None else result
+
+    async def get_browsing_history(self, user_id: str) -> list[dict[str, Any]]:
+        result = await self._request(
+            "get_browsing_history",
+            user_history_path(user_id, "browsing-history"),
+            {"user_id": user_id} if self.mcp else {},
+        )
+        return result["records"] if self.mcp is not None else result
 
     async def get_product(self, sku: str) -> dict[str, Any]:
         path = f"/api/v1/products/{quote(sku, safe='')}"

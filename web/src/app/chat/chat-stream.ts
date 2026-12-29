@@ -1,6 +1,7 @@
 import type { OrderPreview } from "@/lib/orders";
 
 import type { PurchaseSpecSnapshot } from "./purchase-spec";
+import type { RecommendationPlan } from "./recommendation-plan";
 
 export type MallTransport = "rest" | "mcp";
 
@@ -10,12 +11,15 @@ type ChatRequest = {
   expected_message_count?: number;
   mall_transport: MallTransport;
   turn_id: string;
+  user_id?: string;
   purchase_task_id?: string | null;
   restore_version?: number;
 };
 
 export const chatStepLabels = {
   get_cart: "查看模拟购物车",
+  get_user_orders: "查询模拟历史订单",
+  get_browsing_history: "查询模拟浏览记录",
   search_products: "搜索商品",
   get_product_inventory: "查询库存",
   prepare_order: "核对下单信息",
@@ -26,7 +30,7 @@ export const chatStepLabels = {
 export type ChatStep = keyof typeof chatStepLabels;
 
 export type ShoppingActivity = {
-  name: Exclude<ChatStep, "get_cart" | "recommend" | "prepare_reply">;
+  name: "search_products" | "get_product_inventory" | "prepare_order";
   products: { sku: string; name: string; price: number; stock: number; category_id?: string }[];
 };
 
@@ -50,6 +54,7 @@ export async function streamChat(
     onDelta: (text: string, replace: boolean) => void;
     onStep: (step: ChatStep) => void;
     onSpec: (saved: SavedSpec) => void;
+    onPlan: (plan: RecommendationPlan) => void;
   },
   signal: AbortSignal,
 ): Promise<ChatResponse> {
@@ -93,6 +98,9 @@ export async function streamChat(
               throw new Error("导购没有返回有效的采购需求，请重试。");
             }
             callbacks.onSpec(payload);
+            break;
+          case "plan":
+            if (payload.plan) callbacks.onPlan(payload.plan);
             break;
           case "delta":
             if (typeof payload.text === "string") {

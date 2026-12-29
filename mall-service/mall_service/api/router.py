@@ -1,13 +1,16 @@
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from mall_service.models.cart import Cart
 from mall_service.models.category import Category, CategoryAttributes
 from mall_service.models.order import ConfirmOrder, Order
 from mall_service.models.product import Product
+from mall_service.models.user_history import BrowsingEntry, OrderHistoryEntry
 from mall_service.repositories import category_repository, product_repository
 from mall_service.repositories.order_repository import OrderError, order_repository
+from mall_service.seed.recommendation import BROWSING_HISTORY, ORDERS
 from mall_service.services import cart, catalog
 
 api_router = APIRouter()
@@ -33,8 +36,27 @@ def list_products(
     max_price: int | None = None,
     keyword: str = "",
     category_id: str | None = None,
+    product_ids: Annotated[list[str] | None, Query()] = None,
+    ram_gt: Annotated[float | None, Query(ge=0)] = None,
+    ram_gte: Annotated[float | None, Query(ge=0)] = None,
 ) -> list[Product]:
-    return catalog.search_products(max_price, keyword, category_id)
+    return catalog.search_products(
+        max_price, keyword, category_id, product_ids=product_ids, ram_gt=ram_gt, ram_gte=ram_gte
+    )
+
+
+@api_router.get("/users/{user_id}/orders", tags=["mock user history"])
+def get_user_orders(user_id: str) -> list[OrderHistoryEntry]:
+    """读取指定用户的模拟历史订单与购买时的配置。"""
+    return sorted(ORDERS.get(user_id, []), key=lambda order: order.purchased_at, reverse=True)
+
+
+@api_router.get("/users/{user_id}/browsing-history", tags=["mock user history"])
+def get_browsing_history(user_id: str) -> list[BrowsingEntry]:
+    """按时间倒序读取指定用户的模拟浏览记录。"""
+    return sorted(
+        BROWSING_HISTORY.get(user_id, []), key=lambda entry: entry.browsed_at, reverse=True
+    )
 
 
 @api_router.get("/categories", response_model=list[Category], tags=["catalog"])

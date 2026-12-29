@@ -2,7 +2,6 @@ import json
 from contextlib import asynccontextmanager
 
 import httpx
-from agents.tool_context import ToolContext
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 from pydantic import SecretStr
@@ -12,7 +11,6 @@ from agent_service.main import app
 from agent_service.services import spec_extractor
 from agent_service.services.agent_runtime import AgentReply
 from agent_service.services.mall_client import MallClient
-from agent_service.tools.mall_tools import ShoppingContext, search_products
 
 client = TestClient(app)
 
@@ -56,7 +54,6 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
         ),
     )
     calls = []
-    products = []
 
     def mall_http(request):
         path = request.url.path
@@ -68,20 +65,7 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
             calls.append(f"attributes:{key}")
             payload = {"mock": True, "category_id": key, "attributes": DEFINITIONS[key]}
         else:
-            assert path == "/api/v1/products"
-            assert request.url.params["category_id"] == "phone"
-            calls.append("products")
-            payload = [
-                {
-                    "sku": sku,
-                    "name": sku,
-                    "price": 4000,
-                    "stock": 2,
-                    "category_id": "phone",
-                    "attributes": {"color": color, "memory_size": 256},
-                }
-                for sku, color in [("BLACK", "黑色"), ("GOLD", "土豪金")]
-            ]
+            raise AssertionError(f"Unexpected business call before the checkpoint passes: {path}")
         return httpx.Response(200, json=payload)
 
     @asynccontextmanager
@@ -98,7 +82,9 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
         message = inputs["current_user_message"]
         if "catalog" in inputs:
             calls.append("classify")
-            if "笔记本" in message:
+            if "还有货" in message:
+                patch = {"action": "keep", "intent": "lookup"}
+            elif "笔记本" in message:
                 patch = {"action": "choose", "category_id": "laptop"}
             elif "手机" in message:
                 patch = {"action": "choose", "category_id": "phone"}
@@ -161,24 +147,11 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(model_http)),
         )
 
-    async def run_agent(request, settings, snapshot):
-        calls.append("recommend")
+    async def run_agent(_request, _settings, snapshot):
+        calls.append("reply")
         repository = router.conversation_repository()
         conversation = repository.get_conversation(repository.list_conversations()[0].id)
         assert conversation.messages[-1].purchase_spec == snapshot
-        if "手机" in request.message:
-            async with mall_session(settings, "rest") as mall:
-                shopping = ShoppingContext(mall=mall, spec=snapshot.spec)
-                result = await search_products.on_invoke_tool(
-                    ToolContext(
-                        context=shopping,
-                        tool_name="search_products",
-                        tool_call_id="fixture-search",
-                        tool_arguments="{}",
-                    ),
-                    "{}",
-                )
-                products.extend(json.loads(result))
         return AgentReply("模拟导购回复。")
 
     monkeypatch.setattr(spec_extractor, "mall_session", mall_session)
@@ -187,23 +160,22 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
 
     no_category = client.post("/api/v1/chat", json={"message": "你好"})
     assert no_category.status_code == 200
-    assert calls == ["catalog", "classify", "extract", "recommend"]
+    assert calls == ["catalog", "classify", "extract", "reply"]
     calls.clear()
 
     first = client.post(
         "/api/v1/chat",
-        json={"message": "买全新手机，要土豪金，存储至少 256GB，至少一年保修，这周买"},
+        json={"message": "我想买全新手机，要土豪金，存储至少 256GB，至少一年保修，这周买"},
     )
     assert first.status_code == 200
     snapshot = first.json()["purchase_spec"]
     first_spec = snapshot["spec"]
-    assert calls == ["catalog", "classify", "attributes:phone", "extract", "recommend", "products"]
+    assert calls == ["catalog", "classify", "attributes:phone", "extract"]
     assert first_spec["category_id"] == "phone"
     attrs = first_spec["attributes"]
     assert set(attrs) == {"color", "memory_size"}
     assert attrs["color"]["preference"]["value"]["value"] == "土豪金"
     assert attrs["memory_size"]["preference"]["value"]["value"] == 256
-    assert [item["sku"] for item in products] == ["GOLD"]
     assert first_spec["condition"]["value"] == "全新"
     assert first_spec["warranty"]["value"] == "至少一年保修"
     assert first_spec["urgency"]["value"] == "这周买"
@@ -218,6 +190,14 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
     assert updated["spec"]["attributes"]["color"]["preference"] is None
     assert updated["spec"]["attributes"]["memory_size"] == attrs["memory_size"]
 
+    calls.clear()
+    lookup = client.post(
+        "/api/v1/chat", json={"conversation_id": conversation, "message": "它还有货吗？"}
+    )
+    assert lookup.status_code == 200
+    assert lookup.json()["purchase_spec"] == updated
+    assert calls == ["catalog", "classify", "reply"]
+
     switched = client.post(
         "/api/v1/chat",
         json={"conversation_id": conversation, "message": "改买笔记本，至少 32GB 运行内存"},
@@ -230,3 +210,9 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
     assert new_spec["attributes"]["ram_size"]["preference"]["value"]["value"] == 32
     saved = client.get(f"/api/v1/conversations/{conversation}").json()
     assert saved["messages"][0]["purchase_spec"] == snapshot
+    previous, current = sorted(saved["recommendation_plans"], key=lambda plan: plan["status"])
+    assert previous["status"] == "cancelled"
+    assert current["status"] == "waiting_for_user"
+    assert current["spec"]["purchase_task_id"] != previous["spec"]["purchase_task_id"]
+    assert new_spec["condition"] is None
+    assert new_spec["warranty"] is None

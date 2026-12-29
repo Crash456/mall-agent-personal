@@ -12,6 +12,7 @@ class SpecModel(BaseModel):
 
 
 ShortText = Annotated[str, Field(min_length=1, max_length=160)]
+MODEL_REQUIREMENT_NAMES = frozenset({"product_model", "model", "型号", "商品型号", "产品型号"})
 Money = Annotated[float, Field(ge=0, le=1_000_000_000_000, allow_inf_nan=False, strict=True)]
 type SpecList[T] = Annotated[list[T], Field(max_length=12)]
 Origin = Literal["confirmed", "inferred", "derived"]
@@ -85,7 +86,7 @@ AttributeScalar = ShortText | int | float | bool
 
 
 class AttributeCondition(SpecModel):
-    operator: Literal["eq", "gte", "lte", "contains", "one_of", "exclude"] = "eq"
+    operator: Literal["eq", "gt", "gte", "lt", "lte", "contains", "one_of", "exclude"] = "eq"
     value: AttributeScalar | SpecList[AttributeScalar]
 
 
@@ -108,7 +109,20 @@ class Brands(SpecModel):
     excluded: Fact[list[ShortText]] | None = None
 
 
+class RecommendationInput(SpecModel):
+    kind: Literal["unlimited", "previous_purchase", "recently_viewed", "unclear", "confirmed"]
+    evidence: ShortText
+    product_ids: list[ShortText] | None = None
+
+
+class RecommendationBasis(RecommendationInput):
+    source_turn: str
+
+
 class PurchaseSpecPatch(SpecModel):
+    shopping_intent: Literal["recommend", "lookup", "cancel", "other"] = "other"
+    recommendation_requested: bool = False
+    recommendation_requirements: dict[str, RecommendationInput] = Field(default_factory=dict)
     category: FactInput[ShortText] | None = None
     category_schema: CategoryAttributes | None = None
     attributes: dict[str, FactInput[AttributeCondition] | None] = Field(default_factory=dict)
@@ -125,6 +139,8 @@ class PurchaseSpecPatch(SpecModel):
 
 
 class PurchaseSpec(SpecModel):
+    recommendation_requirements: dict[str, RecommendationBasis] = Field(default_factory=dict)
+    candidate_product_ids: list[str] | None = None
     category: Fact[ShortText] | None = None
     category_id: str | None = None
     attributes: dict[str, SpecAttribute] = Field(default_factory=dict)
@@ -138,6 +154,13 @@ class PurchaseSpec(SpecModel):
     condition: Fact[ShortText] | None = None
     warranty: Fact[ShortText] | None = None
     urgency: Fact[ShortText] | None = None
+
+    def required_models(self) -> list[Fact[Requirement]]:
+        return [
+            item for item in self.requirements
+            if item.constraint == "hard"
+            and item.value.attribute.casefold() in MODEL_REQUIREMENT_NAMES
+        ]
 
 
 class PurchaseSpecSnapshot(SpecModel):
@@ -251,7 +274,13 @@ def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: s
             else {}
         )
     for key in patch.model_fields_set:
-        if key in ("category_schema", "attributes"):
+        if key in (
+            "category_schema",
+            "attributes",
+            "shopping_intent",
+            "recommendation_requested",
+            "recommendation_requirements",
+        ):
             continue
         value = getattr(patch, key)
         old = getattr(previous, key)
@@ -305,7 +334,9 @@ def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: s
     return PurchaseSpec.model_validate(updated)
 
 
-def accepts_attribute(definition: AttributeDefinition, condition: AttributeCondition) -> bool:
+def accepts_attribute(
+    definition: AttributeDefinition | SpecAttribute, condition: AttributeCondition
+) -> bool:
     value, operator = condition.value, condition.operator
     if isinstance(value, list):
         if not value or operator not in ("one_of", "exclude"):
@@ -315,7 +346,7 @@ def accepts_attribute(definition: AttributeDefinition, condition: AttributeCondi
         return False
     else:
         values = [value]
-    if operator in ("gte", "lte") and definition.type != "number":
+    if operator in ("gt", "gte", "lt", "lte") and definition.type != "number":
         return False
     if operator == "contains" and definition.type != "text":
         return False
@@ -356,6 +387,8 @@ def unchanged_patch_fields(
     previous: PurchaseSpec, latest: PurchaseSpec, patch: PurchaseSpecPatch
 ) -> bool:
     for key in patch.model_fields_set:
+        if key in ("shopping_intent", "recommendation_requested"):
+            continue
         if key == "category_schema":
             if (previous.category_id, previous.category) != (latest.category_id, latest.category):
                 return False

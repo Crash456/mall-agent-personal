@@ -1,7 +1,9 @@
 import json
 from dataclasses import dataclass, field
 from math import floor
+from operator import ge, gt, le, lt
 from typing import Annotated
+from unicodedata import normalize
 from uuid import uuid4
 
 import httpx
@@ -9,8 +11,20 @@ from agents import RunContextWrapper, function_tool
 from pydantic import Field, TypeAdapter
 
 from agent_service.models.chat import OrderPreview, ProductSnapshot, ShoppingActivity
-from agent_service.models.purchase_spec import AttributeCondition, AttributeScalar, PurchaseSpec
-from agent_service.services.mall_client import MallClient, MallMCPToolError
+from agent_service.models.purchase_spec import (
+    AttributeCondition,
+    AttributeScalar,
+    PurchaseSpec,
+    PurchaseSpecSnapshot,
+)
+from agent_service.models.recommendation import PlanTool, RecommendationPlan, ToolCall
+from agent_service.services.mall_client import (
+    PRODUCTS_PATH,
+    MallClient,
+    MallMCPToolError,
+    product_search_parameters,
+    user_history_path,
+)
 
 product_list = TypeAdapter(list[ProductSnapshot])
 
@@ -21,6 +35,24 @@ class ShoppingContext:
     order_preview: OrderPreview | None = None
     activity: list[ShoppingActivity] = field(default_factory=list)
     spec: PurchaseSpec = field(default_factory=PurchaseSpec)
+    plan: RecommendationPlan | None = None
+    snapshot: PurchaseSpecSnapshot | None = None
+
+    def record(self, name: PlanTool, path: str, arguments: dict, result: list[dict]) -> None:
+        if self.plan:
+            self.plan.context.tool_calls.append(
+                ToolCall(
+                    turn_id=self.plan.context.turn_id,
+                    name=name,
+                    path=path,
+                    arguments=arguments,
+                    result=result,
+                )
+            )
+
+
+class SearchCheckpointRequired(RuntimeError):
+    pass
 
 
 def matches_attribute(actual: AttributeScalar | None, condition: AttributeCondition) -> bool:
@@ -37,10 +69,11 @@ def matches_attribute(actual: AttributeScalar | None, condition: AttributeCondit
             and isinstance(expected, str)
             and (expected.casefold() in actual.casefold())
         )
-    if condition.operator in ("gte", "lte"):
+    comparisons = {"gt": gt, "gte": ge, "lt": lt, "lte": le}
+    if comparison := comparisons.get(condition.operator):
         if type(actual) not in (int, float) or type(expected) not in (int, float):
             return False
-        return actual >= expected if condition.operator == "gte" else actual <= expected
+        return comparison(actual, expected)
     return match_value(actual, expected)
 
 
@@ -60,18 +93,91 @@ async def get_cart(context: RunContextWrapper[ShoppingContext]) -> str:
     return json.dumps(cart, ensure_ascii=False)
 
 
-@function_tool(strict_mode=False)
-async def search_products(
-    context: RunContextWrapper[ShoppingContext], max_price: int | None = None, keyword: str = ""
-) -> str:
-    """Search mock products by name or SKU, with an optional maximum price in CNY."""
+@function_tool(failure_error_function=None)
+async def get_user_orders(context: RunContextWrapper[ShoppingContext]) -> str:
+    """Read purchase snapshots for the current mock user."""
     shopping = context.context
+    assert shopping.plan is not None
+    user_id = shopping.plan.context.user_id
+    orders = await shopping.mall.get_user_orders(user_id)
+    shopping.record(
+        "get_user_orders", user_history_path(user_id, "orders"), {"user_id": user_id}, orders
+    )
+    return json.dumps(orders, ensure_ascii=False)
+
+
+@function_tool(failure_error_function=None)
+async def get_browsing_history(context: RunContextWrapper[ShoppingContext]) -> str:
+    """Read recent browsing records for the current mock user."""
+    shopping = context.context
+    assert shopping.plan is not None
+    user_id = shopping.plan.context.user_id
+    history = await shopping.mall.get_browsing_history(user_id)
+    shopping.record(
+        "get_browsing_history",
+        user_history_path(user_id, "browsing-history"),
+        {"user_id": user_id},
+        history,
+    )
+    return json.dumps(history, ensure_ascii=False)
+
+
+@function_tool(strict_mode=False, failure_error_function=None)
+async def search_products(context: RunContextWrapper[ShoppingContext]) -> str:
+    """Find recommendation candidates using the current approved purchase SPEC."""
+    shopping = context.context
+    if (
+        shopping.plan is None
+        or shopping.snapshot is None
+        or shopping.snapshot.spec != shopping.spec
+        or not shopping.plan.ready_to_search(shopping.snapshot)
+    ):
+        raise SearchCheckpointRequired("当前 SPEC 尚未通过推荐检查。")
     budget = shopping.spec.budget
     in_cny = budget.currency == "CNY"
     interval = budget.preferred_range.value if in_cny and budget.preferred_range else None
-    if in_cny and (budget.max_price or budget.min_price or budget.target_price or interval):
-        max_price = floor(budget.max_price.value) if budget.max_price else None
-    products = await shopping.mall.search_products(max_price, keyword, shopping.spec.category_id)
+    max_price = floor(budget.max_price.value) if in_cny and budget.max_price else None
+    ram = shopping.spec.attributes.get("ram_size")
+    ram_condition = (
+        ram.preference.value
+        if ram and ram.preference and ram.preference.constraint == "hard"
+        else None
+    )
+    models = shopping.spec.required_models()
+    keyword = str(models[0].value.value) if models else ""
+    filters = {}
+    if shopping.spec.candidate_product_ids is not None:
+        filters["product_ids"] = shopping.spec.candidate_product_ids
+    if ram_condition and ram_condition.operator in ("gt", "gte"):
+        filters[f"ram_{ram_condition.operator}"] = ram_condition.value
+    products = await shopping.mall.search_products(
+        max_price,
+        keyword,
+        shopping.spec.category_id,
+        **filters,
+    )
+    shopping.record(
+        "search_products",
+        PRODUCTS_PATH,
+        product_search_parameters(max_price, keyword, shopping.spec.category_id, **filters),
+        products,
+    )
+    products = [
+        item for item in products
+        if item["stock"] >= (shopping.spec.quantity.value if shopping.spec.quantity else 1)
+    ]
+    for model in models:
+        condition = AttributeCondition(
+            operator=model.value.operator,
+            value="".join(normalize("NFKC", str(model.value.value)).split()),
+        )
+        products = [
+            item for item in products
+            if any(
+                matches_attribute("".join(normalize("NFKC", item[key]).split()), condition)
+                for key in ("sku", "name")
+            )
+        ]
     if in_cny and (minimum := budget.min_price):
         products = [item for item in products if item["price"] >= minimum.value]
     preferences = {
@@ -109,21 +215,14 @@ async def search_products(
 
 @function_tool(strict_mode=False)
 async def get_product_inventory(context: RunContextWrapper[ShoppingContext], sku: str) -> str:
-    """Get the current mock inventory for a product SKU."""
+    """Look up price, configuration and stock of a product by exact name or SKU."""
     product = await context.context.mall.get_product(sku)
     context.context.activity.append(
         ShoppingActivity(
             name="get_product_inventory", products=[ProductSnapshot.model_validate(product)]
         )
     )
-    return json.dumps(
-        {
-            "sku": product["sku"],
-            "name": product["name"],
-            "stock": product["stock"],
-        },
-        ensure_ascii=False,
-    )
+    return json.dumps(product, ensure_ascii=False)
 
 
 @function_tool

@@ -25,6 +25,9 @@ from agent_service.models.purchase_spec import (
     PurchaseTaskSummary,
     apply_spec_patch,
 )
+from agent_service.models.recommendation import PreparedRecommendation, RecommendationPlan
+
+DEFAULT_USER_ID = "local_user"
 
 shopping_activity_list = TypeAdapter(list[ShoppingActivity])
 CONVERSATION_SUMMARY_SQL = """
@@ -67,6 +70,10 @@ class ConversationRepository:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS conversation_users (
+                    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
+                    user_id TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     conversation_id TEXT NOT NULL REFERENCES conversations(id),
@@ -117,6 +124,14 @@ class ConversationRepository:
                     FOREIGN KEY (conversation_id, position)
                         REFERENCES messages(conversation_id, position)
                 );
+                CREATE TABLE IF NOT EXISTS recommendation_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+                    purchase_task_id TEXT NOT NULL REFERENCES purchase_tasks(id),
+                    updated_at TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    UNIQUE (conversation_id, purchase_task_id)
+                );
                 """
             )
 
@@ -154,8 +169,21 @@ class ConversationRepository:
                 """,
                 (conversation_id,),
             ).fetchall()
+            user = connection.execute(
+                "SELECT user_id FROM conversation_users WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            plans = connection.execute(
+                """SELECT plan FROM recommendation_plans WHERE conversation_id = ?
+                   ORDER BY updated_at DESC""",
+                (conversation_id,),
+            ).fetchall()
         return ConversationDetail(
             **dict(conversation),
+            user_id=user["user_id"] if user else DEFAULT_USER_ID,
+            recommendation_plans=[
+                RecommendationPlan.model_validate_json(row["plan"]) for row in plans
+            ],
             messages=[
                 ChatMessage(
                     role=row["role"],
@@ -184,12 +212,21 @@ class ConversationRepository:
         conversation_id: str | None,
         expected_count: int,
         messages: list[ChatMessage],
+        plan: RecommendationPlan | None = None,
     ) -> str:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            return self._append_messages(
-                connection, conversation_id, expected_count, messages, datetime.now(UTC).isoformat()
+            now = datetime.now(UTC).isoformat()
+            conversation_id = self._append_messages(
+                connection,
+                conversation_id,
+                expected_count,
+                messages,
+                now,
             )
+            if plan is not None:
+                self._write_plan(connection, plan, now)
+            return conversation_id
 
     @staticmethod
     def _append_messages(
@@ -198,9 +235,11 @@ class ConversationRepository:
         expected_count: int,
         messages: list[ChatMessage],
         updated_at: str,
+        new_conversation_id: str | None = None,
+        user_id: str = DEFAULT_USER_ID,
     ) -> str:
         if conversation_id is None:
-            conversation_id = uuid4().hex
+            conversation_id = new_conversation_id or uuid4().hex
             first_question = next(message.content for message in messages if message.role == "user")
             title = " ".join(first_question.split())
             if len(title) > 48:
@@ -208,6 +247,10 @@ class ConversationRepository:
             connection.execute(
                 "INSERT INTO conversations (id, title, updated_at) VALUES (?, ?, ?)",
                 (conversation_id, title, updated_at),
+            )
+            connection.execute(
+                "INSERT INTO conversation_users (conversation_id, user_id) VALUES (?, ?)",
+                (conversation_id, user_id),
             )
         else:
             current_count = connection.execute(
@@ -312,6 +355,10 @@ class ConversationRepository:
         turn_id: UUID,
         previous: PurchaseSpecSnapshot,
         extracted: PurchaseSpecPatch | PurchaseSpec,
+        recommendation: PreparedRecommendation | None = None,
+        new_conversation_id: str | None = None,
+        user_id: str = DEFAULT_USER_ID,
+        closed_plan: RecommendationPlan | None = None,
     ) -> SavedTurn:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -331,6 +378,8 @@ class ConversationRepository:
                     ChatMessage(role="user", content=message),
                 ],
                 now,
+                new_conversation_id,
+                user_id,
             )
             spec = (
                 apply_spec_patch(previous.spec, extracted, f"{conversation_id}:{position}")
@@ -353,7 +402,8 @@ class ConversationRepository:
                         "UPDATE purchase_tasks SET current_version = ?, updated_at = ? WHERE id = ?",
                         (version, now, task_id),
                     )
-            elif changed:
+            elif changed or recommendation:
+                changed = True
                 task_id = uuid4().hex
                 version = 1
                 title = " ".join(message.split())[:48]
@@ -383,7 +433,40 @@ class ConversationRepository:
                 """,
                 (conversation_id, position, turn_id.hex, snapshot.model_dump_json()),
             )
+            if recommendation:
+                self._write_plan(connection, recommendation.bind_snapshot(snapshot), now)
+            if closed_plan:
+                self._write_plan(connection, closed_plan, now)
             return SavedTurn(conversation_id, position, message, turn_id, snapshot)
+
+    @staticmethod
+    def _write_plan(connection: sqlite3.Connection, plan: RecommendationPlan, now: str) -> None:
+        connection.execute(
+            """
+            INSERT INTO recommendation_plans
+                (plan_id, conversation_id, purchase_task_id, updated_at, plan)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(plan_id) DO UPDATE SET updated_at = excluded.updated_at, plan = excluded.plan
+            """,
+            (
+                plan.plan_id,
+                plan.session_id,
+                plan.spec.purchase_task_id,
+                now,
+                plan.model_dump_json(),
+            ),
+        )
+
+    def save_search_progress(self, turn: SavedTurn, plan: RecommendationPlan) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            count = connection.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+                (turn.conversation_id,),
+            ).fetchone()[0]
+            if count != turn.position + 1:
+                raise ConversationConflictError(turn.conversation_id)
+            self._write_plan(connection, plan, datetime.now(UTC).isoformat())
 
 
 @lru_cache

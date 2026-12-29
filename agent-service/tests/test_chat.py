@@ -1,6 +1,9 @@
 import json
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -15,8 +18,11 @@ from agent_service.models.chat import (
     ShoppingActivity,
 )
 from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch, PurchaseSpecSnapshot
+from agent_service.models.recommendation import RecommendationResult
 from agent_service.services.agent_runtime import AgentReply, AgentStep, TextDelta
 from agent_service.services.conversation_repository import get_conversation_repository
+from agent_service.services.mall_client import MallClient
+from agent_service.workflows import recommendation
 
 client = TestClient(app)
 
@@ -230,28 +236,28 @@ def test_failed_or_concurrent_turn_does_not_replace_history(monkeypatch, tmp_pat
 def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_path) -> None:
     configure_chat(monkeypatch, tmp_path)
     activity = ShoppingActivity(
-        name="search_products",
+        name="get_product_inventory",
         products=[ProductSnapshot(sku="NB-XP14", name="星河 Pro 14", price=8699, stock=28)],
     )
 
     async def stream_agent(request: ChatRequest, _settings: Settings, _snapshot):
-        assert request.message == "想买笔记本"
+        assert request.message == "星河 Pro 14 多少钱？"
         assert request.mall_transport == "mcp"
         yield TextDelta(text="我先查一下。", replace=True)
-        yield AgentStep(name="search_products")
+        yield AgentStep(name="get_product_inventory")
         repository = router.conversation_repository()
         conversation_id = repository.list_conversations()[0].id
         persisted = repository.get_conversation(conversation_id).messages
         assert len(persisted) == 1
         assert persisted[0].purchase_spec == _snapshot
-        yield AgentStep(name="recommend")
+        yield AgentStep(name="prepare_reply")
         yield TextDelta(text="星河 Pro 14。\n", replace=True)
         yield TextDelta(text="模拟价格 8699 元。", replace=False)
         yield AgentReply("星河 Pro 14。\n模拟价格 8699 元。", shopping_activity=[activity])
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
     response = client.post(
-        "/api/v1/chat/stream", json={"message": "想买笔记本", "mall_transport": "mcp"}
+        "/api/v1/chat/stream", json={"message": "星河 Pro 14 多少钱？", "mall_transport": "mcp"}
     )
 
     assert response.status_code == 200
@@ -260,8 +266,8 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
     assert events[0][0] == "spec"
     assert events[1:-1] == [
         ("delta", {"text": "我先查一下。", "replace": True}),
-        ("step", {"name": "search_products"}),
-        ("step", {"name": "recommend"}),
+        ("step", {"name": "get_product_inventory"}),
+        ("step", {"name": "prepare_reply"}),
         ("delta", {"text": "星河 Pro 14。\n", "replace": True}),
         ("delta", {"text": "模拟价格 8699 元。", "replace": False}),
     ]
@@ -271,7 +277,7 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
     assert reply["shopping_activity"] == [activity.model_dump()]
     get_conversation_repository.cache_clear()
     detail = client.get(f"/api/v1/conversations/{reply['conversation_id']}").json()
-    assert detail["messages"][0]["content"] == "想买笔记本"
+    assert detail["messages"][0]["content"] == "星河 Pro 14 多少钱？"
     assert detail["messages"][0]["purchase_spec"] == events[0][1]["purchase_spec"]
     assert detail["messages"][1] == {
         "role": "assistant",
@@ -290,7 +296,7 @@ def test_stream_error_keeps_snapshot_and_can_resume_without_extracting_twice(
         raise TimeoutError
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
-    response = client.post("/api/v1/chat/stream", json={"message": "想买笔记本"})
+    response = client.post("/api/v1/chat/stream", json={"message": "星河 Pro 14 多少钱？"})
 
     assert response.status_code == 200
     events = read_events(response.text)
@@ -314,7 +320,7 @@ def test_stream_error_keeps_snapshot_and_can_resume_without_extracting_twice(
 
     monkeypatch.setattr(router, "extract_spec", extract_again)
     monkeypatch.setattr(router, "run_agent", finish)
-    retry = {"message": "想买笔记本", "turn_id": accepted["turn_id"]}
+    retry = {"message": "星河 Pro 14 多少钱？", "turn_id": accepted["turn_id"]}
     result = client.post("/api/v1/chat", json=retry)
     assert result.status_code == 200
     assert client.post("/api/v1/chat", json=retry).json() == result.json()
@@ -417,3 +423,210 @@ def test_invalid_extraction_stops_before_saving_or_recommending(monkeypatch, tmp
     response = client.post("/api/v1/chat/stream", json={"message": "预算再加一点"})
     assert response.status_code == 502
     assert client.get("/api/v1/conversations").json() == []
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected_caps", "needs_use_case"),
+    [
+        (("10000", "我的预算 8k"), [10000, 8000], False),
+        (("9500左右", "9000左右"), [None, None], False),
+        (("1w左右吧", "主要写代码"), [None], True),
+    ],
+)
+def test_laptop_plan_searches_after_budget_and_use_case_are_confirmed(
+    monkeypatch, tmp_path, answers, expected_caps, needs_use_case
+):
+    configure_chat(monkeypatch, tmp_path)
+    price_caps = []
+
+    async def extract(_previous, message, _history, _settings):
+        if message == "主要写代码":
+            return PurchaseSpecPatch.model_validate({
+                "use_cases": [{"value": {"scenario": "写代码"}}],
+            })
+        assert message == "我想换台笔记本"
+        return PurchaseSpecPatch.model_validate({
+            "recommendation_requested": True,
+            "category": {"value": "笔记本电脑", "constraint": "hard"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": []},
+            "use_cases": [] if needs_use_case else [{"value": {"scenario": "写代码"}}],
+        })
+
+    def products(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/products"
+        cap = request.url.params.get("max_price")
+        price_caps.append(float(cap) if cap is not None else None)
+        return httpx.Response(200, json=[])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(products)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    first = client.post("/api/v1/chat", json={"message": "我想换台笔记本"})
+    assert first.status_code == 200
+    conversation_id = first.json()["conversation_id"]
+    url = f"/api/v1/conversations/{conversation_id}"
+    original = client.get(url).json()["recommendation_plans"][0]
+    assert original["status"] == "waiting_for_user"
+    assert original["checkpoints"][-1]["unmet_requirements"] == (
+        ["budget", "use_cases"] if needs_use_case else ["budget"]
+    )
+    assert price_caps == []
+
+    for message in answers:
+        response = client.post(
+            "/api/v1/chat", json={"message": message, "conversation_id": conversation_id}
+        )
+        assert response.status_code == 200
+        if needs_use_case and message == answers[0]:
+            waiting = client.get(url).json()["recommendation_plans"][0]
+            assert waiting["plan_id"] == original["plan_id"]
+            assert waiting["status"] == "waiting_for_user"
+            assert waiting["checkpoints"][-1]["unmet_requirements"] == ["use_cases"]
+            assert waiting["spec"]["spec"]["budget"]["target_price"]["value"] == 10000
+            assert price_caps == []
+
+    plan = client.get(url).json()["recommendation_plans"][0]
+    assert price_caps == expected_caps
+    assert plan["plan_id"] == original["plan_id"]
+    assert plan["status"] == "completed"
+    questions = {step["target_field"]: step for step in plan["steps"] if step["action"] == "ask_user"}
+    budget_question = questions["budget"]
+    assert budget_question["status"] == "completed"
+    assert budget_question["result"]["answer"] == answers[0]
+    if needs_use_case:
+        assert questions["use_cases"]["status"] == "completed"
+        assert questions["use_cases"]["result"]["answer"] == answers[1]
+    assert [(item["spec_version"], item["passed"]) for item in plan["checkpoints"]] == [
+        (1, False), (2, not needs_use_case), (3, True),
+    ]
+
+
+def test_cancelling_a_waiting_plan_allows_a_fresh_task_in_the_same_chat(monkeypatch, tmp_path):
+    configure_chat(monkeypatch, tmp_path)
+
+    async def extract(_previous, message, _history, _settings):
+        assert message != "先不买了，取消这次推荐。"
+        fields = {
+            "category": {"value": "笔记本电脑"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": []},
+        }
+        if "8000" in message:
+            fields["budget"] = {"max_price": 8000}
+        return PurchaseSpecPatch.model_validate(fields)
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    opening = client.post("/api/v1/chat", json={"message": "我想买台笔记本，最多 8000 元。"}).json()
+    session_id = opening["conversation_id"]
+    url = f"/api/v1/conversations/{session_id}"
+    old = client.get(url).json()["recommendation_plans"][0]
+    assert old["status"] == "waiting_for_user"
+    assert old["checkpoints"][-1]["unmet_requirements"] == ["use_cases"]
+
+    stopped = client.post(
+        "/api/v1/chat", json={"conversation_id": session_id, "message": "先不买了，取消这次推荐。"}
+    )
+    assert stopped.status_code == 200
+    assert "已取消" in stopped.json()["output"]
+    cancelled = client.get(url).json()["recommendation_plans"][0]
+    assert cancelled["plan_id"] == old["plan_id"]
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["steps"][0]["status"] == "superseded"
+
+    client.post("/api/v1/chat", json={"conversation_id": session_id, "message": "我想买台笔记本。"})
+    fresh = next(
+        plan for plan in client.get(url).json()["recommendation_plans"]
+        if plan["plan_id"] != old["plan_id"]
+    )
+    assert fresh["spec"]["purchase_task_id"] != old["spec"]["purchase_task_id"]
+    assert fresh["checkpoints"][-1]["unmet_requirements"] == ["budget", "use_cases"]
+
+
+def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(monkeypatch, tmp_path):
+    configure_chat(monkeypatch, tmp_path)
+    message = "我想买台笔记本写代码，最多 8000 元，只要轻行 14 Pro，只从看过的选，内存比上一台大"
+    paths = []
+
+    async def extract(_previous, text, _history, _settings):
+        assert text == message
+        return PurchaseSpecPatch.model_validate({
+            "category": {"value": "笔记本电脑"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+                {"key": "ram_size", "label": "运行内存", "type": "number", "unit": "GB", "aliases": []},
+            ]},
+            "budget": {"max_price": 8000},
+            "use_cases": [{"value": {"scenario": "写代码"}}],
+            "requirements": [{
+                "value": {"attribute": "product_model", "value": "轻行 14 Pro"},
+                "constraint": "hard",
+            }],
+            "recommendation_requirements": {
+                "candidate_scope": {"kind": "recently_viewed", "evidence": "只从看过的选"},
+                "ram_size": {"kind": "previous_purchase", "evidence": "内存比上一台大"},
+            },
+        })
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        paths.append(path)
+        if path.endswith("/orders"):
+            return httpx.Response(200, json=[{
+                "order_id": "last", "category_id": "laptop", "configuration": {"ram_size": 16},
+            }])
+        if path.endswith("/browsing-history"):
+            if paths.count(path) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json=[{"product_id": "A"}, {"product_id": "B"}])
+        assert request.url.params.get_list("product_ids") == ["A", "B"]
+        assert request.url.params["ram_gt"] == "16"
+        assert request.url.params["max_price"] == "8000"
+        assert request.url.params["keyword"] == "轻行 14 Pro"
+        return httpx.Response(200, json=[
+            {"sku": sku, "name": name, "stock": 1, "price": 7499, "attributes": {"ram_size": 32}}
+            for sku, name in (("A", "轻行 14 Pro"), ("B", "轻行 14 Pro Max"))
+        ])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(handle)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    async def compare(_settings, _snapshot, candidates):
+        assert [item["sku"] for item in candidates] == ["A"]
+        return RecommendationResult(sku="A", explanation="内存 32 GB，售价 7499 元。")
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    monkeypatch.setattr(recommendation, "mall_session", mall_session)
+    monkeypatch.setattr(router, "compare_candidates", compare)
+    first = client.post("/api/v1/chat", json={"user_id": "demo_001", "message": message})
+    assert first.status_code == 200
+    assert "重试" in first.json()["output"]
+    session_id = first.json()["conversation_id"]
+    url = f"/api/v1/conversations/{session_id}"
+    awaiting = client.get(url).json()["recommendation_plans"][0]
+    assert awaiting["status"] == "waiting_for_tool"
+    assert awaiting["checkpoints"][-1]["passed"] is False
+    assert awaiting["context"]["orders"][0]["order_id"] == "last"
+    assert awaiting["context"]["browsing_history"] is None
+    assert awaiting["context"]["tool_calls"][-1]["error"]
+    assert [call.rsplit("/", 1)[-1] for call in paths] == ["orders", "browsing-history"]
+
+    get_conversation_repository.cache_clear()
+    continued = client.post("/api/v1/chat", json={"conversation_id": session_id, "message": "重试"})
+    assert continued.status_code == 200
+    completed = client.get(url).json()["recommendation_plans"][0]
+    assert completed["plan_id"] == awaiting["plan_id"]
+    assert completed["status"] == "completed"
+    assert completed["checkpoints"][-1]["passed"] is True
+    assert completed["result"]["sku"] == "A"
+    assert [call.rsplit("/", 1)[-1] for call in paths] == [
+        "orders", "browsing-history", "browsing-history", "products",
+    ]

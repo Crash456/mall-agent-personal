@@ -23,7 +23,7 @@ def test_health_check() -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["service"] == "mall-service"
-    assert payload["product_count"] == 5
+    assert payload["product_count"] == 9
 
 
 def test_mock_cart_uses_catalog_product() -> None:
@@ -55,7 +55,7 @@ def test_filter_products() -> None:
     response = client.get("/api/v1/products", params={"max_price": 9000, "category_id": "laptop"})
 
     assert response.status_code == 200
-    assert [product["sku"] for product in response.json()] == ["NB-XP14"]
+    assert [product["sku"] for product in response.json()] == ["NB-XP14", "A", "B", "C", "D"]
 
 
 def test_category_attributes_are_typed_and_match_mock_products() -> None:
@@ -96,6 +96,11 @@ def test_get_product_not_found() -> None:
     assert response.status_code == 404
 
 
+def test_named_product_lookup_requires_a_full_match() -> None:
+    assert client.get("/api/v1/products/轻行14 Pro").json()["sku"] == "A"
+    assert client.get("/api/v1/products/轻行14").status_code == 404
+
+
 def test_confirm_and_pay_order_are_retryable() -> None:
     path = f"/api/v1/orders/{uuid4()}"
     request = {"sku": "NB-XP14", "quantity": 2, "unit_price": 8699}
@@ -128,3 +133,19 @@ def test_concurrent_orders_cannot_exceed_stock() -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(confirm, range(2))) == [200, 409]
     assert client.get("/api/v1/products/NB-FG15").json()["stock"] == 0
+
+
+def test_recommendation_mock_history_and_strict_memory_filter() -> None:
+    orders = client.get("/api/v1/users/demo_001/orders").json()
+    assert orders[0]["configuration"]["ram_size"] == 16
+    assert orders[0]["product_name"] == "轻行 14 旧款"
+    browsing = client.get("/api/v1/users/demo_001/browsing-history").json()
+    assert [entry["product_id"] for entry in browsing] == ["A", "B", "C"]
+    for resource in ("orders", "browsing-history"):
+        assert client.get(f"/api/v1/users/without_history/{resource}").json() == []
+
+    filters = {"product_ids": ["A", "B", "C"], "max_price": 8000}
+    strict = client.get("/api/v1/products", params={**filters, "ram_gt": 16})
+    inclusive = client.get("/api/v1/products", params={**filters, "ram_gte": 16})
+    assert [product["sku"] for product in strict.json()] == ["A"]
+    assert [product["sku"] for product in inclusive.json()] == ["A", "B"]

@@ -6,12 +6,24 @@
 - 用户明确取消某个条件时返回 `null`。用户明确说品牌都行时返回 `{"brands":{"only":[],"preferred":[],"excluded":[]}}`。仅放宽一个品牌条件时只更新对应字段。
 - 列表字段一旦出现，传入该字段更新后的完整列表，保留本轮未取消的条目。上版的使用场景、配置和取舍条目保留各自的 value、origin 与 constraint，省略 source_turn。
 - 用户明确表述的条件用 confirmed。必需、至少、最多、只能或排除属于 hard，尽量、优先、最好属于 soft。需要推断的条件用 inferred，只有本轮消息提供直接线索时才推断。购物车、商品信息、助理建议和对话中的假设均不能写成用户条件。
-- 用户说「8000 左右」时输出 `{"budget":{"currency":"CNY","target_price":{"amount":8000,"approximate":true}}}`。区间由服务端按 80% 到 105% 计算。只说「希望 8000」可以输出 approximate 为 false。用户明确说「最多 9000」时输出 max_price。区间偏好用 preferred_range，明确的区间边界用 min_price、max_price。币种未说明时继承上版。没有准确金额的「再加一点」不改预算。用户从硬上限改为弹性目标并明确取消旧上限时，用 max_price:null。
+- 用户说「8000 左右」时输出 `{"budget":{"currency":"CNY","target_price":{"amount":8000,"approximate":true}}}`。区间由服务端按 80% 到 105% 计算。只说「希望 8000」可以输出 approximate 为 false。用户明确说「最多 9000」时输出 max_price。区间偏好用 preferred_range，明确的区间边界用 min_price、max_price。币种未说明时继承上版。没有准确金额的「再加一点」不改预算。用户说「预算改成 1 万左右」等明确替换为弹性预算时，用 min_price:null 和 max_price:null 清除旧边界，用户明确保留的边界除外。
 - 使用场景的 priority 用 primary 或 secondary。分别记录量化配置和口语需求，禁止把「轻一点」推断为某个重量数字。只在用户将两个以上条件排序时提取 priorities，按最重要到次要排列。
-- 类目由服务端维护，输出中省略 category 和 category_schema。category_changed 为 true 时，不继承旧类目的属性或配置值。上版尚无类目，且本轮确定仍在讨论同一件商品时，可以把用户此前明确说过的条件归入新识别的属性。旧商品的使用场景或品牌不再适用时，按本轮语义显式清除。
+- 类目由服务端维护，输出中省略 category 和 category_schema。category_changed 为 true 且已改买另一类商品时，只提取这次购买的条件。只有用户明确沿用旧任务的预算、用途、品牌或范围时才继承相应条件。上版尚无类目，且本轮确定仍在讨论同一件商品时，可以把用户此前明确说过的条件归入新识别的属性。
 - 对照 category_attributes 提取 attributes，只能使用清单给出的 key。用单个 key 记录修改，未提及的 key 不输出，明确说「颜色不限」时输出 `{"attributes":{"color":null}}`。属性没有匹配的定义或缺少可量化值时，可以保留在 requirements，例如「尽量轻便」。
 - 属性条目使用与通用条件相同的 origin 和 constraint，value 内含 operator 与 value。普通取值用 eq；下限、上限用 gte 和 lte；多个可接受值用 one_of 和数组；排除用 exclude 和单值或数组。文本保留用户原词，如「土豪金」。按属性定义的单位提取数值，存储容量 1 TB 在 Mock 目录中写作 1024 GB，256G 写作 256。memory_size 表示存储容量，ram_size 表示运行内存。不要用手机的存储容量判断电脑的运行内存。
 - 通用字段可记录 condition（商品新旧，例如「全新」或「二手也可以」）、warranty（保修要求，例如「至少两年保修」）和 urgency（采购安排，例如「这周内要买」，与送达期限分开）。仅在用户提到时填写。
+
+## 推荐计划
+
+- 本轮请求从商城中挑选、选购、换购或推荐商品时，输出 `"recommendation_requested":true`。继续补充或修改采购需求时仍按普通规则输出变更。单纯查库存、查某款价格、比较指定型号参数、下单或闲聊时省略此字段。
+- 推荐任务中，用户直接声明或修改为单一预算金额，或直接回答预算上限问题时，将金额写入 `budget.max_price`。`k`、`K` 和「千」都表示乘以 1000，`w`、`W` 和「万」表示乘以 10000。含「左右」「大概」「希望」的说法按目标价规则处理。
+- 回答笔记本用途的短句（如「写代码」「日常办公」）也要写入已确认的 `use_cases`。「偶尔玩游戏」等明确提及的次要用途使用 secondary。没有说明用途时，不根据预算、品牌或型号猜测。明确说「用途不限」时，用 `recommendation_requirements.use_cases` 记录 unlimited 和用户原话。随用途说出的品牌、系列或型号偏好按用户原意记录，优先某个系列或型号可写入软性 `requirements`，不能据此限制候选范围。
+- 用户明确指定只能买某个商品全名或型号时，写入 `requirements`，例如 `{"value":{"attribute":"product_model","operator":"eq","value":"用户明确指定的型号"},"origin":"confirmed","constraint":"hard"}`。明确要求商品名称包含某个系列才使用 contains。原样保留用户给出的商品名，不自行生成 SKU。
+- 用 `recommendation_requirements` 记录用户明确说出的不限、相对条件、候选范围以及存在歧义或冲突的限制。字典以预算 `budget`、范围 `candidate_scope`、用途 `use_cases`、类目 `category`、类目属性 key 或待核实的需求名称为键。每项至少包括 `kind` 和 `evidence`。`evidence` 必须是本轮用户原话中的连续片段。未提及的键省略，已有内容会保留。
+- 明确说某项无要求时用 `kind: "unlimited"`。与上一次购买的同类商品比较运行内存时，用 `ram_size: {"kind":"previous_purchase","evidence":"<用户原话>"}`，省略 ram_size 的数字条件，让服务查询购买配置后计算。只有在明确要求运行内存更大时才用这个 kind，其他无法直接解析的比较用 unclear。
+- 只有用户明确说只能在最近浏览过的商品中挑选时，用 `candidate_scope: {"kind":"recently_viewed","evidence":"<用户原话>"}`。浏览、购买或喜好本身不会限制选品范围。仅当用户明确给出商品 ID 并要求只在这些商品中选时，才用 `kind:"confirmed"` 和 `product_ids`。
+- 用户提出关键限制但缺少可执行的值、表达相互冲突或必须澄清含义时用 `kind:"unclear"`，例如要求限制价格但没有给出准确金额。用户给出准确值解除歧义或替换前述相对条件时，用对应字段的正常结构，并可用 `kind:"confirmed"` 记录这次澄清。绝不从业务事实或助理建议补写依据。
+- `gt` 和 `lt` 表示数值的严格大于和严格小于。`gte` 和 `lte` 允许等于。
 
 ## JSON 示例
 

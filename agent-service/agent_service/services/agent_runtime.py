@@ -1,5 +1,4 @@
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Literal
@@ -17,13 +16,13 @@ from openai.types.responses import (
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
 from agent_service.models.chat import ChatRequest, OrderPreview, ShoppingActivity, ShoppingTool
 from agent_service.models.purchase_spec import PurchaseSpecSnapshot
+from agent_service.models.recommendation import PlanTool
 from agent_service.services.mall_client import mall_session
 from agent_service.tools.mall_tools import (
     ShoppingContext,
     get_cart,
     get_product_inventory,
     prepare_order,
-    search_products,
 )
 
 SHOPPING_PROMPT_PATH = SERVICE_DIR / "prompts" / "shopping-assistant.md"
@@ -35,7 +34,7 @@ class TextDelta:
     replace: bool
 
 
-ToolStep = ShoppingTool | Literal["get_cart"]
+ToolStep = ShoppingTool | PlanTool | Literal["get_cart"]
 ReplyStep = Literal["recommend", "prepare_reply"]
 
 
@@ -49,16 +48,6 @@ class AgentReply:
     output: str
     order_preview: OrderPreview | None = None
     shopping_activity: list[ShoppingActivity] = field(default_factory=list)
-
-
-def has_search_results(output: object) -> bool:
-    if not isinstance(output, str):
-        return False
-    try:
-        products = json.loads(output)
-    except ValueError:
-        return False
-    return isinstance(products, list) and bool(products)
 
 
 def build_agent(
@@ -76,7 +65,7 @@ def build_agent(
         model_settings=ModelSettings(
             extra_body={**config.extra_body, "max_tokens": config.max_tokens}
         ),
-        tools=[get_cart, search_products, get_product_inventory, prepare_order],
+        tools=[get_cart, get_product_inventory, prepare_order],
     )
 
 
@@ -150,7 +139,6 @@ async def stream_agent(
                     ):
                         if call.name in (
                             "get_cart",
-                            "search_products",
                             "get_product_inventory",
                             "prepare_order",
                         ):
@@ -158,9 +146,7 @@ async def stream_agent(
                             yield AgentStep(name=call.name)
                     elif isinstance(item, ToolCallOutputItem) and isinstance(call, dict):
                         tool_name = pending_tools.pop(call.get("call_id", ""), None)
-                        if tool_name == "search_products" and has_search_results(item.output):
-                            next_reply_step = "recommend"
-                        elif tool_name and tool_name != "get_cart" and next_reply_step is None:
+                        if tool_name and tool_name != "get_cart" and next_reply_step is None:
                             next_reply_step = "prepare_reply"
                         if not pending_tools and next_reply_step:
                             yield AgentStep(name=next_reply_step)

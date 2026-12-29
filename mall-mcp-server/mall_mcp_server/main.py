@@ -31,7 +31,7 @@ def create_app(
         method: str,
         path: str,
         *,
-        params: dict[str, str | int] | None = None,
+        params: dict[str, str | int | float | list[str]] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         try:
@@ -68,16 +68,39 @@ def create_app(
 
     @server.tool()
     async def search_products(
-        max_price: int | None = None, keyword: str = "", category_id: str | None = None
+        max_price: int | None = None,
+        keyword: str = "",
+        category_id: str | None = None,
+        product_ids: list[str] | None = None,
+        ram_gt: float | None = None,
+        ram_gte: float | None = None,
     ) -> ProductSearchResult:
         """按商品名称或 SKU 搜索模拟商品，可指定人民币最高价格。"""
-        params: dict[str, str | int] = {"keyword": keyword}
+        params: dict[str, str | int | float | list[str]] = {"keyword": keyword}
         if max_price is not None:
             params["max_price"] = max_price
         if category_id is not None:
             params["category_id"] = category_id
+        if product_ids is not None:
+            params["product_ids"] = product_ids
+        if ram_gt is not None:
+            params["ram_gt"] = ram_gt
+        if ram_gte is not None:
+            params["ram_gte"] = ram_gte
         products = await call_mall("GET", "/api/v1/products", params=params)
         return ProductSearchResult.model_validate({"products": products})
+
+    @server.tool()
+    async def get_user_orders(user_id: str) -> dict[str, list[dict[str, Any]]]:
+        """查询当前模拟用户过去购买的商品与购买时的配置。"""
+        path = f"/api/v1/users/{quote(user_id, safe='')}/orders"
+        return {"records": await call_mall("GET", path)}
+
+    @server.tool()
+    async def get_browsing_history(user_id: str) -> dict[str, list[dict[str, Any]]]:
+        """查询当前模拟用户最近浏览过的商品。"""
+        path = f"/api/v1/users/{quote(user_id, safe='')}/browsing-history"
+        return {"records": await call_mall("GET", path)}
 
     @server.tool()
     async def get_product(sku: str) -> Product:
