@@ -8,7 +8,8 @@ PYTHON ?= python3
 export PYTHON
 
 install:
-	$(PYTHON) -m pip install --editable "agent-service[dev]" --editable "mall-service[dev]"
+	$(PYTHON) -m pip install --editable "agent-service[dev]" --editable "mall-service[dev]" \
+		--editable "mall-mcp-server[dev]"
 	npm --prefix web install
 
 dev:
@@ -20,11 +21,13 @@ check:
 test:
 	cd agent-service && $(PYTHON) -m pytest
 	cd mall-service && $(PYTHON) -m pytest
+	cd mall-mcp-server && $(PYTHON) -m pytest
 	npm --prefix web run typecheck
 
 lint:
 	cd agent-service && $(PYTHON) -m ruff check .
 	cd mall-service && $(PYTHON) -m ruff check .
+	cd mall-mcp-server && $(PYTHON) -m ruff check .
 	npm --prefix web run typecheck
 
 build:
@@ -46,3 +49,4 @@ clean:
 	rm -rf web/.next web/out
 	rm -rf agent-service/.pytest_cache agent-service/.ruff_cache
 	rm -rf mall-service/.pytest_cache mall-service/.ruff_cache
+	rm -rf mall-mcp-server/.pytest_cache mall-mcp-server/.ruff_cache

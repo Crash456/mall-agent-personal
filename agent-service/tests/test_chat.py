@@ -51,6 +51,7 @@ def test_chat_passes_follow_up_and_history_to_agent(monkeypatch, tmp_path) -> No
             "message": "它还有货吗？",
             "conversation_id": None,
             "expected_message_count": None,
+            "mall_transport": "rest",
         }
         return AgentReply("模拟库存为 28 件。")
 
@@ -88,6 +89,8 @@ def test_chat_rejects_blank_input_and_system_history() -> None:
         "/api/v1/chat",
         json={"message": "想买笔记本", "history": [{"role": "system", "content": "test"}]},
     )
+    assert response.status_code == 422
+    response = client.post("/api/v1/chat", json={"message": "想买笔记本", "mall_transport": "bad"})
     assert response.status_code == 422
 
 
@@ -227,6 +230,7 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
 
     async def stream_agent(request: ChatRequest, _settings: Settings):
         assert request.message == "想买笔记本"
+        assert request.mall_transport == "mcp"
         yield TextDelta(text="我先查一下。", replace=True)
         yield AgentStep(name="search_products")
         assert router.conversation_repository().list_conversations() == []
@@ -236,7 +240,9 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
         yield AgentReply("星河 Pro 14。\n模拟价格 8699 元。", shopping_activity=[activity])
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
-    response = client.post("/api/v1/chat/stream", json={"message": "想买笔记本"})
+    response = client.post(
+        "/api/v1/chat/stream", json={"message": "想买笔记本", "mall_transport": "mcp"}
+    )
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")

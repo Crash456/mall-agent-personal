@@ -31,6 +31,7 @@ from agent_service.services.conversation_repository import (
     ConversationRepository,
     get_conversation_repository,
 )
+from agent_service.services.mall_client import MallMCPUnavailable
 
 api_router = APIRouter()
 settings = get_settings()
@@ -98,6 +99,8 @@ def chat_errors() -> Iterator[None]:
         yield
     except (TimeoutError, APITimeoutError) as exc:
         raise HTTPException(status_code=504, detail="导购响应超时，请重试。") from exc
+    except MallMCPUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (APIError, AgentsException) as exc:
         logger.warning("Shopping agent request failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="导购服务暂时无法完成请求，请重试。") from exc

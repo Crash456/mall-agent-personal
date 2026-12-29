@@ -9,6 +9,7 @@
 | `web/` | Node.js、Next.js、TypeScript | `http://127.0.0.1:3000` | 产品演示、Agent 界面与 `/status` 自检页 |
 | `agent-service/` | Python、FastAPI、Uvicorn、OpenAI Agents SDK | `http://127.0.0.1:8001` | Agent 本体、对话接口与业务工具 |
 | `mall-service/` | Python、FastAPI、Uvicorn | `http://127.0.0.1:8002` | 商品、库存等模拟业务 API |
+| `mall-mcp-server/` | Python、MCP SDK、Uvicorn | `http://127.0.0.1:8003/mcp/` | 独立 MCP Demo，将工具调用转发到商城 REST API |
 | `docs/` | Markdown | - | 架构、设计与课程 Demo 资料 |
 | `codex_sessions/` | Markdown 会话导出 | - | 课程制作过程中导出的精简版 Codex 会话 |
 
@@ -35,6 +36,7 @@ mall-agent/
 │   │   ├── seed/           # 确定性演示数据
 │   │   └── services/       # 业务服务
 │   └── tests/
+├── mall-mcp-server/        # 独立 MCP Demo 服务
 ├── docs/                   # 架构、开发说明与 Demo 需求
 ├── scripts/                # 启动与自检脚本
 ├── skills/codex-export/    # Codex 会话精简导出 skill
@@ -61,10 +63,11 @@ conda activate agent-camp
 make install
 ```
 
-脚本会把两个 Python 服务以 editable 模式安装到当前激活的 Python 环境，并安装前端依赖。也可以手动执行：
+脚本会把三个 Python 项目以 editable 模式安装到当前激活的 Python 环境，并安装前端依赖。也可以手动执行：
 
 ```bash
-python -m pip install --editable "agent-service[dev]" --editable "mall-service[dev]"
+python -m pip install --editable "agent-service[dev]" --editable "mall-service[dev]" \
+  --editable "mall-mcp-server[dev]"
 npm --prefix web install
 ```
 
@@ -93,6 +96,8 @@ make dev
 - 商城 API 文档：<http://127.0.0.1:8002/docs>
 
 默认端口可通过 `WEB_PORT`、`AGENT_PORT`、`MALL_PORT` 覆盖。
+
+如需单独运行商城和 MCP Server，请参考 [MCP Demo 启动说明](mall-mcp-server/README.md)。
 
 ## 自检
 

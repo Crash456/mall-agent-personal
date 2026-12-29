@@ -1,9 +1,12 @@
 import type { OrderPreview } from "@/lib/orders";
 
+export type MallTransport = "rest" | "mcp";
+
 type ChatRequest = {
   message: string;
   conversation_id: string | null;
   expected_message_count?: number;
+  mall_transport: MallTransport;
 };
 
 export const chatStepLabels = {

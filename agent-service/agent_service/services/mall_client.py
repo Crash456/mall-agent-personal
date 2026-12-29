@@ -1,0 +1,99 @@
+import logging
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import httpx2
+from mcp import Client, MCPError
+from mcp.client.streamable_http import StreamableHTTPError, streamable_http_client
+
+from agent_service.core.config import Settings
+from agent_service.models.chat import MallTransport
+
+logger = logging.getLogger("uvicorn.error.mall_tools")
+MCP_REQUEST_ERRORS = (MCPError, StreamableHTTPError, httpx2.HTTPError, TimeoutError, ExceptionGroup)
+
+
+class MallMCPUnavailable(RuntimeError):
+    pass
+
+
+class MallMCPToolError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class MallClient:
+    rest: httpx.AsyncClient | None = None
+    mcp: Client | None = None
+
+    async def _request(self, name: str, path: str, arguments: dict[str, str | int]) -> Any:
+        if self.mcp is not None:
+            logger.info("Mall MCP tools/call: %s", name)
+            try:
+                result = await self.mcp.call_tool(name, arguments)
+            except MCP_REQUEST_ERRORS as exc:
+                raise MallMCPToolError("商城 MCP 工具暂时无法响应，请重试。") from exc
+            if result.is_error:
+                message = next(
+                    (block.text for block in result.content if block.type == "text"),
+                    "商城 MCP 工具执行失败。",
+                )
+                raise MallMCPToolError(message)
+            if result.structured_content is None:
+                raise MallMCPToolError("商城 MCP 工具未返回有效数据。")
+            return result.structured_content
+
+        assert self.rest is not None
+        logger.info("Mall REST GET %s", path)
+        response = await self.rest.get(path, params=arguments or None)
+        response.raise_for_status()
+        return response.json()
+
+    async def get_cart(self) -> dict[str, Any]:
+        return await self._request("get_cart", "/api/v1/cart", {})
+
+    async def search_products(self, max_price: int | None, keyword: str) -> list[dict[str, Any]]:
+        params: dict[str, str | int] = {"keyword": keyword}
+        if max_price is not None:
+            params["max_price"] = max_price
+        result = await self._request("search_products", "/api/v1/products", params)
+        return result["products"] if self.mcp is not None else result
+
+    async def get_product(self, sku: str) -> dict[str, Any]:
+        path = f"/api/v1/products/{quote(sku, safe='')}"
+        if self.mcp is not None:
+            return await self._request("get_product", path, {"sku": sku})
+        return await self._request("get_product", path, {})
+
+
+@asynccontextmanager
+async def mall_session(settings: Settings, transport: MallTransport) -> AsyncIterator[MallClient]:
+    if transport == "rest":
+        async with httpx.AsyncClient(
+            base_url=settings.mall_service_url, timeout=5.0, trust_env=False
+        ) as rest:
+            yield MallClient(rest=rest)
+        return
+
+    async with httpx2.AsyncClient(timeout=5.0, trust_env=False) as http:
+        url = str(settings.mall_mcp_url)
+        stack = AsyncExitStack()
+        try:
+            try:
+                client = await stack.enter_async_context(
+                    Client(streamable_http_client(url, http_client=http), read_timeout_seconds=5.0)
+                )
+            except MCP_REQUEST_ERRORS as exc:
+                logger.warning("Mall MCP connection failed: %s", type(exc).__name__)
+                raise MallMCPUnavailable(
+                    "无法连接商城 MCP Server，请启动服务后重试，或切回 REST。"
+                ) from exc
+            logger.info("Mall MCP connected: %s", url)
+            yield MallClient(mcp=client)
+        finally:
+            # Keep Agent run errors out of the MCP transport task group on exit.
+            await stack.aclose()

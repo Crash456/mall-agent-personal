@@ -13,7 +13,13 @@ import type { OrderPreview } from "@/lib/orders";
 import { cn } from "@/lib/utils";
 
 import { ChatMarkdown } from "./chat-markdown";
-import { chatStepLabels, streamChat, type ChatStep, type ShoppingActivity } from "./chat-stream";
+import {
+  chatStepLabels,
+  streamChat,
+  type ChatStep,
+  type MallTransport,
+  type ShoppingActivity,
+} from "./chat-stream";
 import { OrderConfirmation } from "./order-confirmation";
 import { ShoppingResults } from "./shopping-results";
 
@@ -73,6 +79,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [draft, setDraft] = useState("");
+  const [mallTransport, setMallTransport] = useState<MallTransport>("rest");
   const [pending, setPending] = useState("");
   const [streamedReply, setStreamedReply] = useState("");
   const [streamedSteps, setStreamedSteps] = useState<ChatStep[]>([]);
@@ -167,6 +174,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
           message,
           conversation_id: conversationId,
           expected_message_count: conversationId ? messages.length : undefined,
+          mall_transport: mallTransport,
         },
         {
           onDelta: (text, replace) => setStreamedReply((previous) => replace ? text : previous + text),
@@ -466,6 +474,28 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
 
           <form onSubmit={send} className="mx-auto mt-auto w-full max-w-5xl shrink-0 px-4 pb-3 pt-2 sm:px-8 sm:pb-4">
             {error && <p role="alert" className="mb-2 text-sm text-[var(--danger)]">{error}</p>}
+            <div role="group" aria-label="商城查询方式" className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <span className="text-[var(--muted-foreground)]">商城查询方式</span>
+              <div className="inline-flex gap-0.5 rounded-lg border bg-[var(--paper)] p-0.5">
+                {(["rest", "mcp"] as const).map((mode) => (
+                  <Button
+                    key={mode}
+                    type="button"
+                    size="sm"
+                    variant={mallTransport === mode ? "soft" : "ghost"}
+                    aria-pressed={mallTransport === mode}
+                    disabled={busy}
+                    onClick={() => setMallTransport(mode)}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {mode === "rest" ? "REST" : "MCP"}
+                  </Button>
+                ))}
+              </div>
+              {mallTransport === "mcp" && (
+                <span className="text-[var(--muted-foreground)]">本地 Demo</span>
+              )}
+            </div>
             <label htmlFor="chat-message" className="sr-only">给购物助理发消息</label>
             <div className="flex items-end gap-2 rounded-2xl border bg-white p-2 shadow-sm focus-within:border-[var(--violet)] sm:p-2.5">
               <textarea

@@ -24,24 +24,4 @@ Web 和 `agent-service` 使用 `/api/v1` 下的 HTTP 接口。
 
 ## MCP 客户端 Demo
 
-`http://127.0.0.1:8002/mcp/` 是**仅供本地 Demo 使用**的 MCP Streamable HTTP 接口。启动 `mall-service` 后，在仓库根目录运行：
-
-```bash
-# 只读查询
-python mall-service/examples/mcp_client.py
-
-# 模拟下单、支付和库存复查
-python mall-service/examples/mcp_client.py --full
-```
-
-脚本通过 MCP 列出工具，搜索 9000 元以内的模拟商品，再查询商品的可用库存。`--full` 会选择一件有货的商品，写入一笔模拟订单和支付状态，并复查订单与库存。可用 `--url` 指定其他本地地址。
-
-| MCP 工具 | 参数 | 操作 |
-| --- | --- | --- |
-| `search_products` | `max_price`、`keyword`，均可省略 | 搜索模拟商品 |
-| `get_product` | `sku` | 查询商品和可用库存 |
-| `get_order` | `order_id` | 查询模拟订单 |
-| `confirm_order` | `order_id`、`request`（`sku`、`quantity`、`unit_price`） | 确认模拟订单并占用库存 |
-| `pay_order` | `order_id` | 将模拟订单标记为已支付 |
-
-MCP 与 HTTP API 共用 SQLite 订单数据。通过任一入口下单后，两个入口都会看到扣减后的可用库存。MCP 工具执行失败时，客户端可以读取结果的 `is_error` 和 `content`。
+[独立 MCP Server](../mall-mcp-server/README.md) 在 `8003` 接收 Demo 客户端的工具调用，并转发到这里的 REST API。启动两个服务后可运行 `python mall-service/examples/mcp_client.py`。

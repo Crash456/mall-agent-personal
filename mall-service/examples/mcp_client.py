@@ -1,4 +1,4 @@
-"""通过 MCP 演示商品查询、模拟下单和模拟支付。"""
+"""通过独立 MCP Server 演示购物车、商品查询、模拟下单和模拟支付。"""
 
 import argparse
 import asyncio
@@ -40,6 +40,9 @@ async def run_demo(url: str, full: bool) -> None:
         listing = await client.list_tools()
         print("模拟商城 MCP 工具", ", ".join(tool.name for tool in listing.tools))
 
+        cart = await call_tool(client, "get_cart", {})
+        print("模拟购物车", "、".join(item["name"] for item in cart["items"]) or "空")
+
         search = await call_tool(client, "search_products", {"max_price": 9000})
         products = search["products"]
         if not products:
@@ -60,7 +63,7 @@ async def run_demo(url: str, full: bool) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8002/mcp/", help="本地 MCP Server 地址")
+    parser.add_argument("--url", default="http://127.0.0.1:8003/mcp/", help="本地 MCP Server 地址")
     parser.add_argument("--full", action="store_true", help="演示模拟下单、支付和库存复查")
     args = parser.parse_args()
     asyncio.run(run_demo(args.url, args.full))

@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, StringConstraints
 
 HISTORY_LIMIT = 20
 ShoppingTool = Literal["search_products", "get_product_inventory", "prepare_order"]
+MallTransport = Literal["rest", "mcp"]
 
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -44,6 +45,7 @@ class ChatRequest(BaseModel):
     history: list[ChatMessage] = Field(default_factory=list, max_length=HISTORY_LIMIT)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
     expected_message_count: int | None = Field(default=None, ge=0)
+    mall_transport: MallTransport = "rest"
 
 
 class ChatResponse(BaseModel):

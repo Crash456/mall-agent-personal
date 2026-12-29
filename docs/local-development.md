@@ -7,7 +7,7 @@ conda activate agent-camp
 make install
 ```
 
-项目统一使用 Python 3.14。安装命令会把两个服务以 editable 模式装入当前激活的 Conda 环境，本地默认使用 `agent-camp`；如需使用其他环境，可在执行 `make` 时传入 `PYTHON=/path/to/python`。
+项目统一使用 Python 3.14。安装命令会把三个 Python 项目以 editable 模式装入当前激活的 Conda 环境，本地默认使用 `agent-camp`；如需使用其他环境，可在执行 `make` 时传入 `PYTHON=/path/to/python`。
 
 ## 启动全部服务
 
@@ -16,6 +16,8 @@ make dev
 ```
 
 脚本按 `mall-service → agent-service → web` 的顺序启动服务，并持续显示三个进程的日志。按 `Ctrl+C` 会关闭本次启动的全部进程。
+
+MCP Demo 单独启动，见 [MCP Server 启动说明](../mall-mcp-server/README.md)。
 
 ## 分服务排查
 

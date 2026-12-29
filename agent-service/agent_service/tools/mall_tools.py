@@ -1,43 +1,31 @@
 import json
 from dataclasses import dataclass, field
-from typing import Annotated, Any
-from urllib.parse import quote
+from typing import Annotated
 from uuid import uuid4
 
 import httpx
 from agents import RunContextWrapper, function_tool
 from pydantic import Field, TypeAdapter
 
-from agent_service.core.config import get_settings
 from agent_service.models.chat import OrderPreview, ProductSnapshot, ShoppingActivity
+from agent_service.services.mall_client import MallClient, MallMCPToolError
 
 product_list = TypeAdapter(list[ProductSnapshot])
 
 
 @dataclass
 class ShoppingContext:
+    mall: MallClient
     order_preview: OrderPreview | None = None
     activity: list[ShoppingActivity] = field(default_factory=list)
 
 
-async def _get(path: str, params: dict[str, Any] | None = None) -> Any:
-    settings = get_settings()
-    async with httpx.AsyncClient(
-        base_url=settings.mall_service_url,
-        timeout=5.0,
-        trust_env=False,
-    ) as client:
-        response = await client.get(path, params=params)
-        response.raise_for_status()
-        return response.json()
-
-
 @function_tool
-async def get_cart() -> str:
+async def get_cart(context: RunContextWrapper[ShoppingContext]) -> str:
     """Read the mock shopping cart for preference clues before searching for recommendations."""
     try:
-        cart = await _get("/api/v1/cart")
-    except (httpx.HTTPError, json.JSONDecodeError):
+        cart = await context.context.mall.get_cart()
+    except httpx.HTTPError, json.JSONDecodeError, MallMCPToolError:
         cart = {"error": "暂时无法读取模拟购物车。"}
     return json.dumps(cart, ensure_ascii=False)
 
@@ -47,10 +35,7 @@ async def search_products(
     context: RunContextWrapper[ShoppingContext], max_price: int | None = None, keyword: str = ""
 ) -> str:
     """Search mock products by name or SKU, with an optional maximum price in CNY."""
-    params: dict[str, str | int] = {"keyword": keyword}
-    if max_price is not None:
-        params["max_price"] = max_price
-    products = await _get("/api/v1/products", params)
+    products = await context.context.mall.search_products(max_price, keyword)
     context.context.activity.append(
         ShoppingActivity(name="search_products", products=product_list.validate_python(products))
     )
@@ -60,7 +45,7 @@ async def search_products(
 @function_tool(strict_mode=False)
 async def get_product_inventory(context: RunContextWrapper[ShoppingContext], sku: str) -> str:
     """Get the current mock inventory for a product SKU."""
-    product = await _get(f"/api/v1/products/{sku}")
+    product = await context.context.mall.get_product(sku)
     context.context.activity.append(
         ShoppingActivity(
             name="get_product_inventory", products=[ProductSnapshot.model_validate(product)]
@@ -85,12 +70,14 @@ async def prepare_order(
     """Prepare one confirmation card for a chosen SKU and quantity without placing an order."""
     try:
         product = ProductSnapshot.model_validate(
-            await _get(f"/api/v1/products/{quote(sku.strip().upper(), safe='')}")
+            await context.context.mall.get_product(sku.strip().upper())
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 404:
             raise
         return "找不到该 SKU，请先查询商城商品。"
+    except MallMCPToolError as exc:
+        return str(exc)
 
     if quantity > product.stock:
         return f"模拟库存剩余 {product.stock} 件，当前数量无法生成确认卡。"

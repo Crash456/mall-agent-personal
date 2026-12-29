@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8001
     mall_service_url: str = "http://127.0.0.1:8002"
+    mall_mcp_url: HttpUrl = HttpUrl("http://127.0.0.1:8003/mcp/")
     database_path: Path
     model: ModelConfig
     deepseek_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="DEEPSEEK_API_KEY")
