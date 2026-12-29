@@ -1,0 +1,264 @@
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class SpecModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+ShortText = Annotated[str, Field(min_length=1, max_length=160)]
+Money = Annotated[float, Field(ge=0, le=1_000_000_000_000, allow_inf_nan=False, strict=True)]
+type SpecList[T] = Annotated[list[T], Field(max_length=12)]
+Origin = Literal["confirmed", "inferred", "derived"]
+Constraint = Literal["hard", "soft", "unknown"]
+
+
+class FactInput[T](SpecModel):
+    value: T
+    origin: Literal["confirmed", "inferred"] = "confirmed"
+    constraint: Constraint = "soft"
+
+
+class Fact[T](SpecModel):
+    value: T
+    origin: Origin
+    constraint: Constraint
+    source_turn: str
+
+
+class PriceRange(SpecModel):
+    min: Money
+    max: Money
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if self.min > self.max:
+            raise ValueError("Price range minimum exceeds maximum")
+        return self
+
+
+class BudgetTarget(SpecModel):
+    amount: Money
+    approximate: bool
+
+
+class BudgetPatch(SpecModel):
+    currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$")] | None = None
+    target_price: BudgetTarget | None = None
+    preferred_range: PriceRange | None = None
+    min_price: Money | None = None
+    max_price: Money | None = None
+
+
+class Budget(SpecModel):
+    currency: str = "CNY"
+    target_price: Fact[Money] | None = None
+    preferred_range: Fact[PriceRange] | None = None
+    min_price: Fact[Money] | None = None
+    max_price: Fact[Money] | None = None
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if self.min_price and self.max_price and self.min_price.value > self.max_price.value:
+            raise ValueError("Minimum budget exceeds maximum budget")
+        return self
+
+
+class UseCase(SpecModel):
+    scenario: ShortText
+    priority: Literal["primary", "secondary"] = "primary"
+
+
+class Requirement(SpecModel):
+    attribute: ShortText
+    operator: Literal["eq", "gte", "lte", "contains"] = "eq"
+    value: ShortText | int | float | bool
+    unit: ShortText | None = None
+
+
+class BrandsPatch(SpecModel):
+    only: list[ShortText] | None = None
+    preferred: list[ShortText] | None = None
+    excluded: list[ShortText] | None = None
+
+
+class Brands(SpecModel):
+    only: Fact[list[ShortText]] | None = None
+    preferred: Fact[list[ShortText]] | None = None
+    excluded: Fact[list[ShortText]] | None = None
+
+
+class PurchaseSpecPatch(SpecModel):
+    category: FactInput[ShortText] | None = None
+    budget: BudgetPatch | None = None
+    use_cases: SpecList[FactInput[UseCase]] | None = None
+    brands: BrandsPatch | None = None
+    requirements: SpecList[FactInput[Requirement]] | None = None
+    priorities: SpecList[FactInput[ShortText]] | None = None
+    quantity: FactInput[Annotated[int, Field(gt=0, strict=True)]] | None = None
+    delivery: FactInput[ShortText] | None = None
+
+
+class PurchaseSpec(SpecModel):
+    category: Fact[ShortText] | None = None
+    budget: Budget = Field(default_factory=Budget)
+    use_cases: list[Fact[UseCase]] = Field(default_factory=list)
+    brands: Brands = Field(default_factory=Brands)
+    requirements: list[Fact[Requirement]] = Field(default_factory=list)
+    priorities: list[Fact[ShortText]] = Field(default_factory=list)
+    quantity: Fact[int] | None = None
+    delivery: Fact[ShortText] | None = None
+
+
+class PurchaseSpecSnapshot(SpecModel):
+    purchase_task_id: str | None = None
+    version: int | None = None
+    spec: PurchaseSpec = Field(default_factory=PurchaseSpec)
+
+
+class PurchaseTaskSummary(SpecModel):
+    id: str
+    title: str
+    current_version: int
+    updated_at: str
+
+
+class PurchaseSpecVersion(SpecModel):
+    version: int
+    spec: PurchaseSpec
+    source_conversation_id: str
+    source_message_position: int
+    created_at: str
+
+
+class PurchaseTaskDetail(PurchaseTaskSummary):
+    versions: list[PurchaseSpecVersion]
+
+
+def make_fact[T](
+    value: T,
+    source_turn: str,
+    constraint: Constraint,
+    previous: Fact[T] | None = None,
+    origin: Origin = "confirmed",
+) -> Fact[T]:
+    if origin == "inferred" and constraint == "hard":
+        constraint = "soft"
+    if previous and (previous.value, previous.origin, previous.constraint) == (
+        value,
+        origin,
+        constraint,
+    ):
+        return previous
+    return Fact(value=value, origin=origin, constraint=constraint, source_turn=source_turn)
+
+
+def apply_budget(previous: Budget, patch: BudgetPatch | None, source: str) -> Budget:
+    if patch is None:
+        return Budget()
+    data = previous.model_dump()
+    updates = patch.model_fields_set
+    if "currency" in updates:
+        currency = patch.currency or "CNY"
+        if currency != previous.currency:
+            previous = Budget(currency=currency)
+            data = previous.model_dump()
+    if "target_price" in updates:
+        target = patch.target_price
+        data["target_price"] = (
+            make_fact(target.amount, source, "soft", previous.target_price) if target else None
+        )
+        if previous.preferred_range and previous.preferred_range.origin == "derived":
+            data["preferred_range"] = None
+        if target and target.approximate:
+            amount = Decimal(str(target.amount))
+            lower = (amount * Decimal("0.80")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            upper = (amount * Decimal("1.05")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            data["preferred_range"] = make_fact(
+                PriceRange(min=float(lower), max=float(upper)),
+                source,
+                "soft",
+                previous.preferred_range,
+                origin="derived",
+            )
+    if "preferred_range" in updates:
+        interval = patch.preferred_range
+        data["preferred_range"] = (
+            make_fact(interval, source, "soft", previous.preferred_range) if interval else None
+        )
+    for key in ("min_price", "max_price"):
+        if key in updates:
+            amount = getattr(patch, key)
+            data[key] = (
+                make_fact(amount, source, "hard", getattr(previous, key))
+                if amount is not None
+                else None
+            )
+    return Budget.model_validate(data)
+
+
+def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: str) -> PurchaseSpec:
+    updated = previous.model_dump()
+    for key in patch.model_fields_set:
+        value = getattr(patch, key)
+        old = getattr(previous, key)
+        if key == "budget":
+            updated[key] = apply_budget(old, value, source)
+        elif key == "brands":
+            brands = old.model_dump() if value is not None else {}
+            if value is not None:
+                for name in value.model_fields_set:
+                    entries = getattr(value, name)
+                    brands[name] = (
+                        make_fact(
+                            entries,
+                            source,
+                            "soft" if name == "preferred" else "hard",
+                            getattr(old, name),
+                        )
+                        if entries is not None
+                        else None
+                    )
+            updated[key] = brands
+        elif key in ("use_cases", "requirements", "priorities"):
+            updated[key] = [
+                make_fact(
+                    item.value,
+                    source,
+                    item.constraint,
+                    next((fact for fact in old if fact.value == item.value), None),
+                    item.origin,
+                )
+                for item in value or []
+            ]
+        else:
+            updated[key] = (
+                make_fact(value.value, source, value.constraint, old, value.origin)
+                if value is not None
+                else None
+            )
+    return PurchaseSpec.model_validate(updated)
+
+
+def unchanged_patch_fields(
+    previous: PurchaseSpec, latest: PurchaseSpec, patch: PurchaseSpecPatch
+) -> bool:
+    for key in patch.model_fields_set:
+        change = getattr(patch, key)
+        before, after = getattr(previous, key), getattr(latest, key)
+        if (
+            isinstance(change, (BudgetPatch, BrandsPatch))
+            and "currency" not in change.model_fields_set
+        ):
+            fields = change.model_fields_set
+            if isinstance(change, BudgetPatch):
+                fields = fields | {"currency"}
+                if "target_price" in fields:
+                    fields = fields | {"preferred_range"}
+            if any(getattr(before, field) != getattr(after, field) for field in fields):
+                return False
+        elif before != after:
+            return False
+    return True

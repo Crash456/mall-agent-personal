@@ -21,6 +21,12 @@ import {
   type ShoppingActivity,
 } from "./chat-stream";
 import { OrderConfirmation } from "./order-confirmation";
+import {
+  PurchaseSpecPanel,
+  type PurchaseSpecSnapshot,
+  type PurchaseTask,
+  type PurchaseTaskDetail,
+} from "./purchase-spec";
 import { ShoppingResults } from "./shopping-results";
 
 type ChatMessage = {
@@ -29,6 +35,8 @@ type ChatMessage = {
   steps?: ChatStep[];
   order_preview?: OrderPreview;
   shopping_activity?: ShoppingActivity[];
+  purchase_spec?: PurchaseSpecSnapshot;
+  turn_id?: string;
 };
 
 type ConversationSummary = {
@@ -43,7 +51,7 @@ type ConversationDetail = ConversationSummary & { messages: ChatMessage[] };
 const panes = [
   { key: "history", label: "对话记录", icon: History },
   { key: "messages", label: "导购对话", icon: MessageSquare },
-  { key: "results", label: "实时选品", icon: LayoutList },
+  { key: "results", label: "采购与选品", icon: LayoutList },
 ] as const;
 
 const conversationDate = new Intl.DateTimeFormat("zh-CN", {
@@ -81,12 +89,26 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const [draft, setDraft] = useState("");
   const [mallTransport, setMallTransport] = useState<MallTransport>("rest");
   const [pending, setPending] = useState("");
+  const [pendingAccepted, setPendingAccepted] = useState(false);
+  const [tasks, setTasks] = useState<PurchaseTask[]>([]);
+  const [taskSelection, setTaskSelection] = useState<string | null | undefined>();
+  const [taskDetail, setTaskDetail] = useState<PurchaseTaskDetail>();
+  const [tasksError, setTasksError] = useState("");
+  const [taskDetailError, setTaskDetailError] = useState("");
   const [streamedReply, setStreamedReply] = useState("");
   const [streamedSteps, setStreamedSteps] = useState<ChatStep[]>([]);
   const [error, setError] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const activeStream = useRef<AbortController | null>(null);
+  const lastAttempt = useRef<{
+    id: string;
+    message: string;
+    taskId?: string | null;
+    restoreVersion?: number;
+  } | null>(null);
+  const snapshot = messages.findLast((message) => message.purchase_spec)?.purchase_spec;
+  const taskId = taskSelection === undefined ? snapshot?.purchase_task_id : taskSelection;
 
   useEffect(() => {
     if (transcript.current) {
@@ -113,6 +135,35 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     return () => controller.abort();
   }, [historyRevision]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    setTasksError("");
+    fetchChatJson<PurchaseTask[]>("/purchase-tasks", "无法加载采购任务。", {
+      signal: controller.signal,
+    }).then((result) => {
+      if (!controller.signal.aborted) setTasks(result);
+    }).catch(() => {
+      if (!controller.signal.aborted) setTasksError("无法加载采购任务。");
+    });
+    return () => controller.abort();
+  }, [historyRevision]);
+
+  useEffect(() => {
+    setTaskDetailError("");
+    if (!taskId) return;
+    const controller = new AbortController();
+    fetchChatJson<PurchaseTaskDetail>(
+      "/purchase-tasks/" + encodeURIComponent(taskId),
+      "无法读取采购需求。",
+      { signal: controller.signal },
+    ).then((result) => {
+      if (!controller.signal.aborted) setTaskDetail(result);
+    }).catch(() => {
+      if (!controller.signal.aborted) setTaskDetailError("无法读取采购需求。");
+    });
+    return () => controller.abort();
+  }, [taskId, historyRevision]);
+
   const busy = Boolean(pending || openingId);
 
   useEffect(() => {
@@ -127,6 +178,8 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
       if (controller.signal.aborted) return;
       setConversationId(conversation.id);
       setMessages(conversation.messages);
+      setTaskSelection(undefined);
+      lastAttempt.current = null;
       if (conversationId !== openingId) setDraft("");
       setOpeningId(null);
     }).catch((err) => {
@@ -146,6 +199,8 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   function newChat() {
     setConversationId(null);
     setMessages([]);
+    setTaskSelection(undefined);
+    lastAttempt.current = null;
     setDraft("");
     setError("");
     focusComposer();
@@ -157,11 +212,27 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     focusComposer();
   }
 
-  async function send(event: FormEvent<HTMLFormElement>) {
+  function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const message = draft.trim();
+    void submitMessage(draft.trim());
+  }
+
+  async function submitMessage(message: string, restore?: { taskId: string; version: number }) {
     if (!message || busy || activeStream.current) return;
 
+    const selection = restore?.taskId ?? taskSelection;
+    const tail = messages.at(-1);
+    const retry = lastAttempt.current;
+    const sameAttempt = retry?.message === message && retry.taskId === selection && !restore;
+    const resume = !restore && selection === undefined && tail?.role === "user" && tail.content === message
+      ? tail.turn_id : undefined;
+    const attempt = sameAttempt ? retry : {
+      id: resume ?? crypto.randomUUID(),
+      message,
+      taskId: selection,
+      restoreVersion: restore?.version,
+    };
+    lastAttempt.current = attempt;
     const controller = new AbortController();
     activeStream.current = controller;
     setError("");
@@ -175,27 +246,44 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
           conversation_id: conversationId,
           expected_message_count: conversationId ? messages.length : undefined,
           mall_transport: mallTransport,
+          purchase_task_id: attempt.taskId,
+          restore_version: attempt.restoreVersion,
+          turn_id: attempt.id,
         },
         {
           onDelta: (text, replace) => setStreamedReply((previous) => replace ? text : previous + text),
           onStep: (step) => setStreamedSteps((previous) => [...previous, step]),
+          onSpec: (saved) => {
+            setConversationId(saved.conversation_id);
+            setPendingAccepted(true);
+            setTaskSelection(undefined);
+            lastAttempt.current = { ...attempt, taskId: undefined };
+            setHistoryRevision((revision) => revision + 1);
+            setMessages((previous) => previous.some(({ turn_id }) => turn_id === saved.turn_id)
+              ? previous
+              : [...previous, {
+                role: "user",
+                content: message,
+                turn_id: saved.turn_id,
+                purchase_spec: saved.purchase_spec,
+              }]);
+          },
         },
         controller.signal,
       );
 
       setConversationId(payload.conversation_id);
       setHistoryRevision((revision) => revision + 1);
-      setMessages((previous) => [
-        ...previous,
-        { role: "user", content: message },
-        {
+      lastAttempt.current = null;
+      setMessages((previous) => previous.at(-1)?.turn_id === attempt.id
+        ? [...previous, {
           role: "assistant",
           content: payload.output,
           steps: payload.steps,
           order_preview: payload.order_preview,
           shopping_activity: payload.shopping_activity,
-        },
-      ]);
+        }]
+        : previous);
     } catch (err) {
       if (!controller.signal.aborted) {
         setError(err instanceof Error && err.name === "Error" ? err.message : "发送失败，请重试。");
@@ -204,6 +292,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     } finally {
       activeStream.current = null;
       setPending("");
+      setPendingAccepted(false);
       setStreamedReply("");
       setStreamedSteps([]);
     }
@@ -212,15 +301,19 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const visibleMessages: ChatMessage[] = pending
     ? [
         ...messages,
-        { role: "user", content: pending },
+        ...(!pendingAccepted ? [{ role: "user" as const, content: pending }] : []),
         ...(streamedReply || streamedSteps.length
           ? [{ role: "assistant" as const, content: streamedReply, steps: streamedSteps }]
           : []),
       ]
     : messages;
-  const latestShoppingMessage = messages.findLast((message) =>
-    message.shopping_activity?.length || message.order_preview,
-  );
+  const latestShoppingMessage = taskSelection === undefined
+    ? messages.findLast((message, index) => {
+      if (!message.shopping_activity?.length && !message.order_preview) return false;
+      const from = messages[index - 1]?.purchase_spec;
+      return from?.purchase_task_id === snapshot?.purchase_task_id && from?.version === snapshot?.version;
+    })
+    : undefined;
 
   return (
     <div className="flex h-dvh min-h-0 flex-col bg-[var(--surface)]">
@@ -466,7 +559,8 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
             </div>
             {pending && !streamedReply && streamedSteps.length === 0 && (
               <p role="status" className="mx-auto flex w-full max-w-5xl items-center gap-2 px-4 py-4 text-xs text-[var(--muted-foreground)] sm:px-8">
-                <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" /> 购物助理正在回复…
+                <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                {pendingAccepted ? "购物助理正在回复…" : "正在提取并保存采购需求…"}
               </p>
             )}
             {visibleMessages.length > 0 && !pending && <div className="shrink-0 pb-5" />}
@@ -528,6 +622,31 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
           busy={busy}
           visible={pane === "results"}
           onPrompt={usePrompt}
+          preferredBudget={snapshot?.spec.budget.currency === "CNY"
+            ? snapshot.spec.budget.preferred_range?.value : undefined}
+          purchaseSpec={
+            <>
+              <PurchaseSpecPanel
+                key={`${taskId ?? ""}:${snapshot?.version ?? ""}`}
+                snapshot={snapshot}
+                tasks={tasks}
+                task={taskDetail?.id === taskId ? taskDetail : undefined}
+                selection={taskSelection}
+                busy={busy}
+                onSelect={(id) => {
+                  setTaskSelection(id);
+                  lastAttempt.current = null;
+                }}
+                onRestore={(id, version) => {
+                  focusComposer();
+                  void submitMessage(`请恢复采购需求第 ${version} 版。`, { taskId: id, version });
+                }}
+              />
+              {(tasksError || taskDetailError) && (
+                <p role="status" className="text-xs text-[var(--warning)]">{tasksError || taskDetailError}</p>
+              )}
+            </>
+          }
         />
       </main>
     </div>

@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from agent_service.models.purchase_spec import PurchaseSpecSnapshot
+
 HISTORY_LIMIT = 20
 ShoppingTool = Literal["search_products", "get_product_inventory", "prepare_order"]
 MallTransport = Literal["rest", "mcp"]
@@ -38,6 +40,8 @@ class ChatMessage(BaseModel):
     shopping_activity: list[ShoppingActivity] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
+    purchase_spec: PurchaseSpecSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
+    turn_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ChatRequest(BaseModel):
@@ -46,6 +50,9 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
     expected_message_count: int | None = Field(default=None, ge=0)
     mall_transport: MallTransport = "rest"
+    purchase_task_id: str | None = Field(default=None, min_length=1, max_length=64)
+    restore_version: int | None = Field(default=None, gt=0)
+    turn_id: UUID | None = None
 
 
 class ChatResponse(BaseModel):
@@ -55,6 +62,7 @@ class ChatResponse(BaseModel):
     shopping_activity: list[ShoppingActivity] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
+    purchase_spec: PurchaseSpecSnapshot
 
 
 class ConversationSummary(BaseModel):

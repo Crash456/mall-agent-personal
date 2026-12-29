@@ -1,10 +1,11 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 
@@ -14,6 +15,15 @@ from agent_service.models.chat import (
     ConversationSummary,
     OrderPreview,
     ShoppingActivity,
+)
+from agent_service.models.purchase_spec import (
+    PurchaseSpec,
+    PurchaseSpecPatch,
+    PurchaseSpecSnapshot,
+    PurchaseSpecVersion,
+    PurchaseTaskDetail,
+    PurchaseTaskSummary,
+    apply_spec_patch,
 )
 
 shopping_activity_list = TypeAdapter(list[ShoppingActivity])
@@ -31,6 +41,19 @@ CONVERSATION_SUMMARY_SQL = """
 
 class ConversationConflictError(Exception):
     """The conversation changed while an answer was being generated."""
+
+
+class PurchaseTaskConflictError(Exception):
+    """Another conversation updated this purchase task."""
+
+
+@dataclass(frozen=True)
+class SavedTurn:
+    conversation_id: str
+    position: int
+    message: str
+    turn_id: UUID
+    purchase_spec: PurchaseSpecSnapshot
 
 
 class ConversationRepository:
@@ -68,6 +91,32 @@ class ConversationRepository:
                     FOREIGN KEY (conversation_id, position)
                         REFERENCES messages(conversation_id, position)
                 );
+                CREATE TABLE IF NOT EXISTS purchase_tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    current_version INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS purchase_spec_versions (
+                    purchase_task_id TEXT NOT NULL REFERENCES purchase_tasks(id),
+                    version INTEGER NOT NULL,
+                    spec TEXT NOT NULL,
+                    source_conversation_id TEXT NOT NULL,
+                    source_message_position INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (purchase_task_id, version),
+                    FOREIGN KEY (source_conversation_id, source_message_position)
+                        REFERENCES messages(conversation_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS message_purchase_specs (
+                    conversation_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    turn_id TEXT NOT NULL UNIQUE,
+                    snapshot TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, position),
+                    FOREIGN KEY (conversation_id, position)
+                        REFERENCES messages(conversation_id, position)
+                );
                 """
             )
 
@@ -96,10 +145,11 @@ class ConversationRepository:
                 return None
             rows = connection.execute(
                 """
-                SELECT role, content, preview, activity
+                SELECT role, content, preview, activity, turn_id, snapshot
                 FROM messages
                 LEFT JOIN message_order_previews USING (conversation_id, position)
                 LEFT JOIN message_shopping_activity USING (conversation_id, position)
+                LEFT JOIN message_purchase_specs USING (conversation_id, position)
                 WHERE conversation_id = ? ORDER BY position
                 """,
                 (conversation_id,),
@@ -118,6 +168,12 @@ class ConversationRepository:
                         if row["activity"]
                         else []
                     ),
+                    turn_id=row["turn_id"],
+                    purchase_spec=(
+                        PurchaseSpecSnapshot.model_validate_json(row["snapshot"])
+                        if row["snapshot"]
+                        else None
+                    ),
                 )
                 for row in rows
             ],
@@ -131,58 +187,203 @@ class ConversationRepository:
     ) -> str:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            updated_at = datetime.now(UTC).isoformat()
-            if conversation_id is None:
-                conversation_id = uuid4().hex
-                first_question = next(
-                    message.content for message in messages if message.role == "user"
-                )
-                title = " ".join(first_question.split())
-                if len(title) > 48:
-                    title = title[:47] + "…"
-                connection.execute(
-                    "INSERT INTO conversations (id, title, updated_at) VALUES (?, ?, ?)",
-                    (conversation_id, title, updated_at),
-                )
-            else:
-                current_count = connection.execute(
-                    "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
-                    (conversation_id,),
-                ).fetchone()[0]
-                if current_count != expected_count:
-                    raise ConversationConflictError(conversation_id)
-                connection.execute(
-                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (updated_at, conversation_id),
-                )
-            connection.executemany(
-                "INSERT INTO messages (conversation_id, position, role, content) VALUES (?, ?, ?, ?)",
-                [
-                    (conversation_id, position, message.role, message.content)
-                    for position, message in enumerate(messages, start=expected_count)
-                ],
+            return self._append_messages(
+                connection, conversation_id, expected_count, messages, datetime.now(UTC).isoformat()
             )
-            connection.executemany(
-                "INSERT INTO message_order_previews (conversation_id, position, preview) VALUES (?, ?, ?)",
-                [
-                    (conversation_id, position, message.order_preview.model_dump_json())
-                    for position, message in enumerate(messages, start=expected_count)
-                    if message.order_preview is not None
-                ],
+
+    @staticmethod
+    def _append_messages(
+        connection: sqlite3.Connection,
+        conversation_id: str | None,
+        expected_count: int,
+        messages: list[ChatMessage],
+        updated_at: str,
+    ) -> str:
+        if conversation_id is None:
+            conversation_id = uuid4().hex
+            first_question = next(message.content for message in messages if message.role == "user")
+            title = " ".join(first_question.split())
+            if len(title) > 48:
+                title = title[:47] + "…"
+            connection.execute(
+                "INSERT INTO conversations (id, title, updated_at) VALUES (?, ?, ?)",
+                (conversation_id, title, updated_at),
             )
-            connection.executemany(
-                "INSERT INTO message_shopping_activity (conversation_id, position, activity) VALUES (?, ?, ?)",
-                [
-                    (
-                        conversation_id,
-                        position,
-                        shopping_activity_list.dump_json(message.shopping_activity).decode(),
-                    )
-                    for position, message in enumerate(messages, start=expected_count)
-                    if message.shopping_activity
-                ],
+        else:
+            current_count = connection.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()[0]
+            if current_count != expected_count:
+                raise ConversationConflictError(conversation_id)
+            connection.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (updated_at, conversation_id),
             )
+        connection.executemany(
+            "INSERT INTO messages (conversation_id, position, role, content) VALUES (?, ?, ?, ?)",
+            [
+                (conversation_id, position, message.role, message.content)
+                for position, message in enumerate(messages, start=expected_count)
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO message_order_previews (conversation_id, position, preview) VALUES (?, ?, ?)",
+            [
+                (conversation_id, position, message.order_preview.model_dump_json())
+                for position, message in enumerate(messages, start=expected_count)
+                if message.order_preview is not None
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO message_shopping_activity (conversation_id, position, activity) VALUES (?, ?, ?)",
+            [
+                (
+                    conversation_id,
+                    position,
+                    shopping_activity_list.dump_json(message.shopping_activity).decode(),
+                )
+                for position, message in enumerate(messages, start=expected_count)
+                if message.shopping_activity
+            ],
+        )
         return conversation_id
+
+    def list_purchase_tasks(self) -> list[PurchaseTaskSummary]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM purchase_tasks ORDER BY updated_at DESC, id"
+            ).fetchall()
+        return [PurchaseTaskSummary(**dict(row)) for row in rows]
+
+    def get_purchase_task(self, task_id: str) -> PurchaseTaskDetail | None:
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            task = connection.execute(
+                "SELECT * FROM purchase_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if task is None:
+                return None
+            versions = connection.execute(
+                """
+                SELECT version, spec, source_conversation_id, source_message_position, created_at
+                FROM purchase_spec_versions WHERE purchase_task_id = ? ORDER BY version DESC
+                """,
+                (task_id,),
+            ).fetchall()
+        return PurchaseTaskDetail(
+            **dict(task),
+            versions=[
+                PurchaseSpecVersion(
+                    **{**dict(row), "spec": PurchaseSpec.model_validate_json(row["spec"])}
+                )
+                for row in versions
+            ],
+        )
+
+    @staticmethod
+    def _find_turn(connection: sqlite3.Connection, turn_id: UUID) -> SavedTurn | None:
+        row = connection.execute(
+            """
+            SELECT conversation_id, position, content, snapshot FROM message_purchase_specs
+            JOIN messages USING (conversation_id, position) WHERE turn_id = ?
+            """,
+            (turn_id.hex,),
+        ).fetchone()
+        if row is None:
+            return None
+        return SavedTurn(
+            row["conversation_id"],
+            row["position"],
+            row["content"],
+            turn_id,
+            PurchaseSpecSnapshot.model_validate_json(row["snapshot"]),
+        )
+
+    def find_turn(self, turn_id: UUID) -> SavedTurn | None:
+        with self._connect() as connection:
+            return self._find_turn(connection, turn_id)
+
+    def save_spec_turn(
+        self,
+        conversation_id: str | None,
+        history: list[ChatMessage],
+        message: str,
+        turn_id: UUID,
+        previous: PurchaseSpecSnapshot,
+        extracted: PurchaseSpecPatch | PurchaseSpec,
+    ) -> SavedTurn:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._find_turn(connection, turn_id):
+                raise ConversationConflictError(conversation_id)
+
+            now = datetime.now(UTC).isoformat()
+            position = len(history)
+            conversation_id = self._append_messages(
+                connection,
+                conversation_id,
+                position if conversation_id else 0,
+                [ChatMessage(role="user", content=message)]
+                if conversation_id
+                else [
+                    *history,
+                    ChatMessage(role="user", content=message),
+                ],
+                now,
+            )
+            spec = (
+                apply_spec_patch(previous.spec, extracted, f"{conversation_id}:{position}")
+                if isinstance(extracted, PurchaseSpecPatch)
+                else extracted
+            )
+            task_id = previous.purchase_task_id
+            version = previous.version
+            changed = spec != previous.spec
+            if task_id:
+                current = connection.execute(
+                    "SELECT current_version FROM purchase_tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                if current is None or current["current_version"] != version:
+                    raise PurchaseTaskConflictError(task_id)
+                if changed:
+                    assert version is not None
+                    version += 1
+                    connection.execute(
+                        "UPDATE purchase_tasks SET current_version = ?, updated_at = ? WHERE id = ?",
+                        (version, now, task_id),
+                    )
+            elif changed:
+                task_id = uuid4().hex
+                version = 1
+                title = " ".join(message.split())[:48]
+                connection.execute(
+                    """
+                    INSERT INTO purchase_tasks (id, title, current_version, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (task_id, title, version, now),
+                )
+
+            if changed:
+                connection.execute(
+                    """
+                    INSERT INTO purchase_spec_versions (
+                        purchase_task_id, version, spec, source_conversation_id,
+                        source_message_position, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (task_id, version, spec.model_dump_json(), conversation_id, position, now),
+                )
+            snapshot = PurchaseSpecSnapshot(purchase_task_id=task_id, version=version, spec=spec)
+            connection.execute(
+                """
+                INSERT INTO message_purchase_specs (conversation_id, position, turn_id, snapshot)
+                VALUES (?, ?, ?, ?)
+                """,
+                (conversation_id, position, turn_id.hex, snapshot.model_dump_json()),
+            )
+            return SavedTurn(conversation_id, position, message, turn_id, snapshot)
 
 
 @lru_cache

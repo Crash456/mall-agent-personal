@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass, field
+from math import floor
 from typing import Annotated
 from uuid import uuid4
 
@@ -8,6 +9,7 @@ from agents import RunContextWrapper, function_tool
 from pydantic import Field, TypeAdapter
 
 from agent_service.models.chat import OrderPreview, ProductSnapshot, ShoppingActivity
+from agent_service.models.purchase_spec import Budget
 from agent_service.services.mall_client import MallClient, MallMCPToolError
 
 product_list = TypeAdapter(list[ProductSnapshot])
@@ -18,6 +20,7 @@ class ShoppingContext:
     mall: MallClient
     order_preview: OrderPreview | None = None
     activity: list[ShoppingActivity] = field(default_factory=list)
+    budget: Budget = field(default_factory=Budget)
 
 
 @function_tool
@@ -35,7 +38,29 @@ async def search_products(
     context: RunContextWrapper[ShoppingContext], max_price: int | None = None, keyword: str = ""
 ) -> str:
     """Search mock products by name or SKU, with an optional maximum price in CNY."""
-    products = await context.context.mall.search_products(max_price, keyword)
+    shopping = context.context
+    budget = shopping.budget
+    interval = budget.preferred_range.value if budget.preferred_range else None
+    if budget.currency == "CNY" and (
+        budget.max_price or budget.min_price or budget.target_price or interval
+    ):
+        max_price = floor(budget.max_price.value) if budget.max_price else None
+    products = await shopping.mall.search_products(max_price, keyword)
+    if budget.currency == "CNY":
+        if minimum := budget.min_price:
+            products = [item for item in products if item["price"] >= minimum.value]
+        if interval or budget.target_price:
+            target = (
+                budget.target_price.value
+                if budget.target_price
+                else (interval.min + interval.max) / 2
+            )
+            products.sort(
+                key=lambda item: (
+                    interval is not None and not interval.min <= item["price"] <= interval.max,
+                    abs(item["price"] - target),
+                )
+            )
     context.context.activity.append(
         ShoppingActivity(name="search_products", products=product_list.validate_python(products))
     )

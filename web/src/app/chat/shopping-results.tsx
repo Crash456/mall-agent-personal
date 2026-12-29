@@ -1,4 +1,5 @@
 import { ArrowUpRight, Database, LayoutList, ShoppingBag } from "lucide-react";
+import type { ReactNode } from "react";
 
 import { ProductVisual } from "@/components/demo/product-visual";
 import { Button } from "@/components/ui/button";
@@ -7,12 +8,14 @@ import { cn } from "@/lib/utils";
 
 import { chatStepLabels, type ShoppingActivity } from "./chat-stream";
 
-export function ShoppingResults({ activity, preview, busy, visible, onPrompt }: {
+export function ShoppingResults({ activity, preview, busy, visible, onPrompt, purchaseSpec, preferredBudget }: {
   activity?: ShoppingActivity[];
   preview?: OrderPreview;
   busy: boolean;
   visible: boolean;
   onPrompt: (prompt: string) => void;
+  purchaseSpec: ReactNode;
+  preferredBudget?: { min: number; max: number };
 }) {
   const latest = activity?.at(-1);
   const products = latest?.products ?? [];
@@ -28,19 +31,19 @@ export function ShoppingResults({ activity, preview, busy, visible, onPrompt }: 
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-5 xl:px-6">
         <div>
-          <h2 id="chat-results-heading" className="text-sm font-semibold">实时选品</h2>
-          <p className="mt-1 text-xs text-[var(--muted-foreground)]">显示当前对话最近查到的商品</p>
+          <h2 id="chat-results-heading" className="text-sm font-semibold">采购与选品</h2>
         </div>
         <span className="grid size-9 place-items-center rounded-xl border bg-[var(--surface)] text-[var(--violet-strong)]">
           <LayoutList className="size-4" aria-hidden="true" />
         </span>
       </div>
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 xl:px-6">
+        {purchaseSpec}
         <section aria-labelledby="chat-products-heading">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 id="chat-products-heading" className="text-sm font-semibold">
-                {latest?.name === "get_product_inventory" ? "库存查询结果" : "符合条件的商品"}
+                {latest?.name === "get_product_inventory" ? "库存查询结果" : "商品查询结果"}
               </h3>
               <p className="mt-1 text-xs text-[var(--muted-foreground)]">来自 mall-service · 模拟价格与库存</p>
             </div>
@@ -67,6 +70,13 @@ export function ShoppingResults({ activity, preview, busy, visible, onPrompt }: 
                           ? "text-[var(--success)]" : "text-[var(--warning)]")}>
                           模拟库存 {product.stock} 件
                         </p>
+                        {latest.name === "search_products" && preferredBudget && (
+                          product.price < preferredBudget.min || product.price > preferredBudget.max
+                        ) && (
+                          <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
+                            {product.price > preferredBudget.max ? "高于首选预算区间" : "低于首选预算区间"}
+                          </p>
+                        )}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-end gap-1 border-t px-2 py-2">

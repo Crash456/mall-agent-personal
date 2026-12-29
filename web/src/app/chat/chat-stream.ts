@@ -1,5 +1,7 @@
 import type { OrderPreview } from "@/lib/orders";
 
+import type { PurchaseSpecSnapshot } from "./purchase-spec";
+
 export type MallTransport = "rest" | "mcp";
 
 type ChatRequest = {
@@ -7,6 +9,9 @@ type ChatRequest = {
   conversation_id: string | null;
   expected_message_count?: number;
   mall_transport: MallTransport;
+  turn_id: string;
+  purchase_task_id?: string | null;
+  restore_version?: number;
 };
 
 export const chatStepLabels = {
@@ -33,11 +38,18 @@ type ChatResponse = {
   shopping_activity?: ShoppingActivity[];
 };
 
+type SavedSpec = {
+  conversation_id: string;
+  turn_id: string;
+  purchase_spec: PurchaseSpecSnapshot;
+};
+
 export async function streamChat(
   request: ChatRequest,
   callbacks: {
     onDelta: (text: string, replace: boolean) => void;
     onStep: (step: ChatStep) => void;
+    onSpec: (saved: SavedSpec) => void;
   },
   signal: AbortSignal,
 ): Promise<ChatResponse> {
@@ -76,6 +88,12 @@ export async function streamChat(
 
         const payload = JSON.parse(data);
         switch (event) {
+          case "spec":
+            if (typeof payload.conversation_id !== "string" || typeof payload.turn_id !== "string" || !payload.purchase_spec?.spec) {
+              throw new Error("导购没有返回有效的采购需求，请重试。");
+            }
+            callbacks.onSpec(payload);
+            break;
           case "delta":
             if (typeof payload.text === "string") {
               callbacks.onDelta(payload.text, payload.replace === true);
