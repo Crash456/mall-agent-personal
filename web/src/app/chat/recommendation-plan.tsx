@@ -23,6 +23,7 @@ type FieldCheck = {
   state: "confirmed" | "unlimited" | "pending";
   required: boolean;
   passed: boolean;
+  skipped?: boolean;
   value: string | number | boolean | (string | { scenario: string })[]
     | Parameters<typeof formatAttributeCondition>[0] | BudgetPreference | null;
   evidence: CheckEvidence | CheckEvidence[] | null;
@@ -35,6 +36,7 @@ type PlanCheckpoint = {
   passed: boolean;
   checks: FieldCheck[];
   unmet_requirements: string[];
+  direct_recommendation?: { evidence: string } | null;
 };
 type PlanToolCall = {
   turn_id: string;
@@ -49,7 +51,7 @@ type PlanStep = {
   step_id: string;
   turn_id: string;
   target_field: string;
-  status: "waiting" | "completed" | "superseded" | "failed";
+  status: "waiting" | "completed" | "superseded" | "skipped" | "failed";
 } & (
   | { action: "get_user_orders" | "get_browsing_history"; result: { product_id: string }[] | { error: string } }
   | { action: "ask_user"; result: { question?: string; answer?: string; reason?: string } }
@@ -86,12 +88,14 @@ const fieldLabels: Record<string, string> = {
   candidate_scope: "候选范围",
   ram_size: "运行内存",
   use_cases: "使用场景",
+  shopping_preference: "选购取舍",
   weight: "重量",
   quantity: "采购数量",
   product_model: "商品型号",
+  condition: "商品新旧",
 };
 
-const searchTitle = "按完整 SPEC 搜索候选商品";
+const searchTitle = "按当前 SPEC 搜索候选商品";
 const recommendTitle = "比较实际候选并给出推荐";
 const amount = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
@@ -99,6 +103,7 @@ const rowStatus = {
   completed: { label: "已完成", icon: CircleCheck, tone: "text-[var(--success)]" },
   waiting: { label: "待回复", icon: CircleHelp, tone: "text-[var(--warning)]" },
   superseded: { label: "已失效", icon: CircleMinus, tone: "text-[var(--muted-foreground)]" },
+  skipped: { label: "已跳过", icon: CircleMinus, tone: "text-[var(--muted-foreground)]" },
   failed: { label: "查询失败", icon: CircleMinus, tone: "text-[var(--warning)]" },
   passed: { label: "通过", icon: CircleCheck, tone: "text-[var(--success)]" },
   unmet: { label: "未通过", icon: CircleDashed, tone: "text-[var(--warning)]" },
@@ -122,6 +127,7 @@ function describeCheck(plan: RecommendationPlan, check: FieldCheck) {
   const evidence = Array.isArray(check.evidence) ? undefined : check.evidence;
   const quote = evidence?.user?.evidence ?? evidence?.evidence;
   const userWords = quote ? `用户原话「${quote}」` : undefined;
+  if (check.skipped) return { condition: "未指定 · 已跳过追问" };
   if (state === "unlimited") return { condition: "明确不限", basis: userWords };
   if (state === "pending") {
     return {
@@ -177,12 +183,19 @@ function CheckpointDetails({ plan, checkpoint }: {
       <h4 className="flex items-center gap-2 text-xs font-semibold">
         <ListChecks className="size-4" aria-hidden="true" /> Checkpoint · SPEC v{checkpoint.spec_version}
       </h4>
+      {checkpoint.direct_recommendation && (
+        <p className="mt-1 break-words text-[11px] text-[var(--muted-foreground)]">
+          直接推荐 · 「{checkpoint.direct_recommendation.evidence}」
+        </p>
+      )}
       <ul className="mt-2.5 space-y-2.5">
         {checkpoint.checks.map((check) => {
           const { condition, basis } = describeCheck(plan, check);
           const label = check.field === "budget" && typeof check.value === "number"
             ? "预算上限" : labelForField(plan, check.field);
-          const status = check.state === "pending" && !check.required ? "superseded" : check.passed ? "passed" : "unmet";
+          const status = check.skipped ? "skipped"
+            : check.state === "pending" && !check.required ? "superseded"
+            : check.passed ? "passed" : "unmet";
           const { icon: Icon, tone } = rowStatus[status];
           return (
             <li key={check.field} className="flex items-start gap-2">
@@ -211,7 +224,7 @@ function describeStep(plan: RecommendationPlan, step: PlanStep, products: PlanPr
     case "get_browsing_history":
       return {
         ...row,
-        title: "解析最近浏览范围",
+        title: step.target_field === "candidate_scope" ? "解析最近浏览范围" : "查询最近浏览记录",
         summary: Array.isArray(step.result) ? `取得 ${step.result.length} 条浏览记录` : step.result.error,
       };
     case "ask_user":
@@ -228,7 +241,7 @@ function describeStep(plan: RecommendationPlan, step: PlanStep, products: PlanPr
         title: searchTitle,
         summary: candidates.length === 0
           ? "没有符合条件的候选商品"
-          : `实际返回 ${candidates.length} 款候选 · ${ids}${candidates.length > 3 ? " 等" : ""}`,
+          : `符合 SPEC 的候选 ${candidates.length} 款 · ${ids}${candidates.length > 3 ? " 等" : ""}`,
       };
     }
     case "recommend": {
@@ -293,7 +306,7 @@ function ContextStatus({ context }: { context: RecommendationPlan["context"] }) 
             {context.tool_calls.map((call, index) => (
               <li key={`${call.turn_id}:${call.name}:${index}`} className="border-t pt-2 text-[11px] leading-5">
                 <p className="font-medium">
-                  {chatStepLabels[call.name]} · {call.error ?? `返回 ${call.result.length} 条`}
+                  {chatStepLabels[call.name]} · {call.error ?? `接口返回 ${call.result.length} 条`}
                 </p>
                 <p className="break-all font-mono text-[var(--muted-foreground)]">{call.path}</p>
                 <dl className="text-[var(--muted-foreground)]">

@@ -10,13 +10,14 @@ PRODUCTS = [
         price=price,
         stock=10,
         category_id="laptop",
-        attributes={"ram_size": ram},
+        condition="全新",
+        attributes={"ram_size": ram, "battery_life": battery_life, "usb_c_ports": usb_c_ports},
     )
-    for sku, name, ram, price in (
-        ("A", "轻行 14 Pro", 32, 7499),
-        ("B", "远山 14", 16, 6499),
-        ("C", "星海 16 Pro", 32, 8999),
-        ("D", "云帆 14", 32, 6999),
+    for sku, name, ram, price, battery_life, usb_c_ports in (
+        ("A", "轻行 14 Pro", 32, 7499, 12, 2),
+        ("B", "远山 14", 16, 6499, 9, 1),
+        ("C", "星海 16 Pro", 32, 8999, 14, 1),
+        ("D", "云帆 14", 32, 6999, 8, 2),
     )
 ]
 

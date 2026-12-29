@@ -75,10 +75,28 @@ def test_invalid_hard_attribute_remains_a_checkpoint_gap_until_corrected() -> No
     before = apply_requirements(PurchaseSpec(), category, "买台笔记本写代码，最多8000元", "session:0")
     pending = apply_requirements(before, bad, "至少 32 GB 内存", "session:2")
     assert [item.field for item in check_spec(pending, {}) if not item.passed] == ["ram_size"]
+    assert [item.field for item in check_spec(pending, {}, direct=True) if not item.passed] == ["ram_size"]
     assert pending.recommendation_requirements["ram_size"].evidence == "至少 32 GB 内存"
     confirmed = apply_requirements(pending, good, "内存至少 32 GB", "session:4")
     assert all(item.passed for item in check_spec(confirmed, {}))
     assert confirmed.attributes["ram_size"].preference.value.value == 32
+
+
+def test_direct_checkpoint_leaves_unknown_values_pending_and_keeps_explicit_scope() -> None:
+    message = "只从我看过的商品里选，不用再问了"
+    patch = PurchaseSpecPatch.model_validate({
+        "recommendation_requirements": {
+            "candidate_scope": {"kind": "recently_viewed", "evidence": "只从我看过的商品里选"},
+        },
+    })
+    spec = apply_requirements(PurchaseSpec(), patch, message, "session:0")
+    checks = check_spec(spec, {}, direct=True)
+
+    assert [check.field for check in checks if not check.passed] == ["candidate_scope"]
+    skipped = [check for check in checks if check.skipped]
+    assert [check.field for check in skipped] == ["category", "budget"]
+    assert all(check.state == "pending" and check.value is None and check.question is None for check in skipped)
+    assert spec.category is None and spec.budget.max_price is None
 
 
 @pytest.mark.parametrize("message", ["10000", "10K", "1 万元", "10,000 元"])
@@ -87,6 +105,11 @@ def test_standalone_budget_amount_uses_pending_budget_context(message: str) -> N
     assert accepted is not None and accepted.budget is not None
     assert accepted.budget.max_price == 10000
     assert parse_budget_update(message, awaiting_budget=False) is None
+
+
+def test_number_reply_to_an_attribute_question_is_not_a_budget() -> None:
+    assert parse_budget_update("最多 3", awaiting_budget=False, awaiting_other_number=True) is None
+    assert parse_budget_update("最多 9000 元", awaiting_budget=False, awaiting_other_number=True)
 
 
 @pytest.mark.parametrize(

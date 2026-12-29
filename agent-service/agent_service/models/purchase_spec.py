@@ -13,6 +13,10 @@ class SpecModel(BaseModel):
 
 ShortText = Annotated[str, Field(min_length=1, max_length=160)]
 MODEL_REQUIREMENT_NAMES = frozenset({"product_model", "model", "型号", "商品型号", "产品型号"})
+PRODUCT_CONDITIONS = {
+    "全新": "全新", "新的": "全新", "新机": "全新",
+    "二手": "二手", "二手机": "二手", "翻新": "翻新", "翻新机": "翻新",
+}
 Money = Annotated[float, Field(ge=0, le=1_000_000_000_000, allow_inf_nan=False, strict=True)]
 type SpecList[T] = Annotated[list[T], Field(max_length=12)]
 Origin = Literal["confirmed", "inferred", "derived"]
@@ -119,9 +123,21 @@ class RecommendationBasis(RecommendationInput):
     source_turn: str
 
 
+class DirectRecommendation(SpecModel):
+    evidence: ShortText
+    history: Literal["orders", "browsing_history"] | None = None
+
+
+class RecommendationFollowUp(SpecModel):
+    question: ShortText
+    reason: ShortText
+
+
 class PurchaseSpecPatch(SpecModel):
     shopping_intent: Literal["recommend", "lookup", "cancel", "other"] = "other"
     recommendation_requested: bool = False
+    direct_recommendation: DirectRecommendation | None = None
+    recommendation_follow_up: RecommendationFollowUp | None = None
     recommendation_requirements: dict[str, RecommendationInput] = Field(default_factory=dict)
     category: FactInput[ShortText] | None = None
     category_schema: CategoryAttributes | None = None
@@ -154,6 +170,11 @@ class PurchaseSpec(SpecModel):
     condition: Fact[ShortText] | None = None
     warranty: Fact[ShortText] | None = None
     urgency: Fact[ShortText] | None = None
+
+    def required_product_condition(self) -> str | None:
+        if self.condition and self.condition.constraint == "hard":
+            return PRODUCT_CONDITIONS.get(self.condition.value)
+        return None
 
     def required_models(self) -> list[Fact[Requirement]]:
         return [
@@ -279,6 +300,8 @@ def apply_spec_patch(previous: PurchaseSpec, patch: PurchaseSpecPatch, source: s
             "attributes",
             "shopping_intent",
             "recommendation_requested",
+            "direct_recommendation",
+            "recommendation_follow_up",
             "recommendation_requirements",
         ):
             continue
@@ -387,7 +410,10 @@ def unchanged_patch_fields(
     previous: PurchaseSpec, latest: PurchaseSpec, patch: PurchaseSpecPatch
 ) -> bool:
     for key in patch.model_fields_set:
-        if key in ("shopping_intent", "recommendation_requested"):
+        if key in (
+            "shopping_intent", "recommendation_requested", "direct_recommendation",
+            "recommendation_follow_up",
+        ):
             continue
         if key == "category_schema":
             if (previous.category_id, previous.category) != (latest.category_id, latest.category):

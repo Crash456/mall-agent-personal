@@ -4,7 +4,13 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecSnapshot, SpecModel
+from agent_service.models.purchase_spec import (
+    DirectRecommendation,
+    PurchaseSpec,
+    PurchaseSpecSnapshot,
+    RecommendationFollowUp,
+    SpecModel,
+)
 
 PlanTool = Literal["get_user_orders", "get_browsing_history", "search_products"]
 PlanAction = PlanTool | Literal["ask_user", "recommend"]
@@ -42,7 +48,7 @@ class PlanContext(SpecModel):
 class PlanChoice(SpecModel):
     turn_id: str
     target_field: str
-    action: PlanAction
+    action: PlanAction | Literal["skip_question"]
     reason: str
 
 
@@ -52,7 +58,7 @@ class PlanStep(SpecModel):
     action: PlanAction
     target_field: str
     dependencies: list[str] = Field(default_factory=list)
-    status: Literal["waiting", "completed", "superseded", "failed"] = "waiting"
+    status: Literal["waiting", "completed", "superseded", "skipped", "failed"] = "waiting"
     result: Any = None
 
 
@@ -61,6 +67,7 @@ class FieldCheck(SpecModel):
     state: Literal["confirmed", "unlimited", "pending"]
     required: bool = True
     passed: bool
+    skipped: bool = False
     value: Any = None
     evidence: Any = None
     question: str | None = None
@@ -75,6 +82,7 @@ class PlanCheckpoint(SpecModel):
     checks: list[FieldCheck]
     unmet_requirements: list[str]
     passed: bool
+    direct_recommendation: DirectRecommendation | None = None
 
 
 class RecommendationResult(SpecModel):
@@ -94,6 +102,7 @@ class RecommendationPlan(SpecModel):
     choices: list[PlanChoice] = Field(default_factory=list)
     steps: list[PlanStep] = Field(default_factory=list)
     checkpoints: list[PlanCheckpoint] = Field(default_factory=list)
+    follow_up: RecommendationFollowUp | None = None
     corrections: list[None] = Field(default_factory=list, max_length=0)
     result: RecommendationResult | None = None
 
@@ -124,6 +133,7 @@ class PreparedRecommendation:
     plan: RecommendationPlan
     spec: PurchaseSpec
     checks: list[FieldCheck]
+    direct_recommendation: DirectRecommendation | None = None
 
     def bind_snapshot(self, snapshot: PurchaseSpecSnapshot) -> RecommendationPlan:
         assert snapshot.spec == self.spec
@@ -138,10 +148,13 @@ class PreparedRecommendation:
                 checks=self.checks,
                 unmet_requirements=unmet,
                 passed=not unmet,
+                direct_recommendation=self.direct_recommendation,
             )
         )
         failed_lookup = any(
-            step.status == "failed" and step.turn_id == self.plan.context.turn_id
+            step.status == "failed"
+            and step.turn_id == self.plan.context.turn_id
+            and step.target_field in unmet
             for step in self.plan.steps
         )
         if failed_lookup:

@@ -8,6 +8,7 @@ _PRODUCTS = [
         price=9199,
         stock=12,
         category_id="laptop",
+        condition="全新",
         attributes={
             "color": "银色",
             "memory_size": 1024,
@@ -16,6 +17,8 @@ _PRODUCTS = [
             "weight": 1.85,
             "processor": "Core Ultra 7",
             "graphics": "集成显卡",
+            "battery_life": 10,
+            "usb_c_ports": 2,
         },
     ),
     Product(
@@ -24,6 +27,7 @@ _PRODUCTS = [
         price=8699,
         stock=28,
         category_id="laptop",
+        condition="全新",
         attributes={
             "color": "深空灰",
             "memory_size": 512,
@@ -32,6 +36,8 @@ _PRODUCTS = [
             "weight": 1.35,
             "processor": "Core Ultra 5",
             "graphics": "集成显卡",
+            "battery_life": 11,
+            "usb_c_ports": 2,
         },
     ),
     Product(
@@ -40,6 +46,7 @@ _PRODUCTS = [
         price=9999,
         stock=8,
         category_id="laptop",
+        condition="全新",
         attributes={
             "color": "黑色",
             "memory_size": 1024,
@@ -48,6 +55,8 @@ _PRODUCTS = [
             "weight": 2.3,
             "processor": "Ryzen 7",
             "graphics": "RTX 4060",
+            "battery_life": 7,
+            "usb_c_ports": 1,
         },
     ),
     Product(
@@ -56,6 +65,7 @@ _PRODUCTS = [
         price=3999,
         stock=15,
         category_id="phone",
+        condition="全新",
         attributes={
             "color": "土豪金",
             "memory_size": 256,
@@ -71,6 +81,7 @@ _PRODUCTS = [
         price=4499,
         stock=9,
         category_id="phone",
+        condition="全新",
         attributes={
             "color": "黑色",
             "memory_size": 512,

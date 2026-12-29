@@ -49,6 +49,7 @@ def test_list_products() -> None:
         "category_id": "laptop",
     }
     assert first["attributes"]["ram_size"] == 32
+    assert first["condition"] == "全新"
 
 
 def test_filter_products() -> None:
@@ -74,6 +75,8 @@ def test_category_attributes_are_typed_and_match_mock_products() -> None:
     assert phone_attributes["esim"]["type"] == "boolean"
     assert "esim" not in laptop_attributes
     assert laptop_attributes["weight"]["unit"] == "kg"
+    assert laptop_attributes["battery_life"]["unit"] == "小时"
+    assert laptop_attributes["usb_c_ports"]["unit"] == "个"
     assert client.get("/api/v1/categories/unknown/attributes").status_code == 404
 
     products = client.get("/api/v1/products", params={"category_id": "phone"}).json()
@@ -149,3 +152,7 @@ def test_recommendation_mock_history_and_strict_memory_filter() -> None:
     inclusive = client.get("/api/v1/products", params={**filters, "ram_gte": 16})
     assert [product["sku"] for product in strict.json()] == ["A"]
     assert [product["sku"] for product in inclusive.json()] == ["A", "B"]
+
+    product = strict.json()[0]
+    assert product["attributes"]["battery_life"] == 12
+    assert product["attributes"]["usb_c_ports"] == 2

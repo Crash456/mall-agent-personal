@@ -20,6 +20,7 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
         "price": 8699,
         "stock": 28,
         "category_id": "laptop",
+        "condition": "全新",
         "attributes": {"ram_size": 16},
     }
     cart = {

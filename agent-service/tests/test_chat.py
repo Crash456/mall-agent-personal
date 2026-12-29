@@ -430,7 +430,7 @@ def test_invalid_extraction_stops_before_saving_or_recommending(monkeypatch, tmp
     [
         (("10000", "我的预算 8k"), [10000, 8000], False),
         (("9500左右", "9000左右"), [None, None], False),
-        (("1w左右吧", "主要写代码"), [None], True),
+        (("1w左右吧", "主要用 VS Code 写网页前端"), [None], True),
     ],
 )
 def test_laptop_plan_searches_after_budget_and_use_case_are_confirmed(
@@ -438,18 +438,18 @@ def test_laptop_plan_searches_after_budget_and_use_case_are_confirmed(
 ):
     configure_chat(monkeypatch, tmp_path)
     price_caps = []
+    use_case = {"value": {"scenario": "用 VS Code 写网页前端"}}
+    opening = "我想换台笔记本" if needs_use_case else "我想换台笔记本，用 VS Code 写网页前端"
 
     async def extract(_previous, message, _history, _settings):
-        if message == "主要写代码":
-            return PurchaseSpecPatch.model_validate({
-                "use_cases": [{"value": {"scenario": "写代码"}}],
-            })
-        assert message == "我想换台笔记本"
+        if message == "主要用 VS Code 写网页前端":
+            return PurchaseSpecPatch.model_validate({"use_cases": [use_case]})
+        assert message == opening
         return PurchaseSpecPatch.model_validate({
             "recommendation_requested": True,
             "category": {"value": "笔记本电脑", "constraint": "hard"},
             "category_schema": {"mock": True, "category_id": "laptop", "attributes": []},
-            "use_cases": [] if needs_use_case else [{"value": {"scenario": "写代码"}}],
+            "use_cases": [] if needs_use_case else [use_case],
         })
 
     def products(request: httpx.Request) -> httpx.Response:
@@ -467,7 +467,7 @@ def test_laptop_plan_searches_after_budget_and_use_case_are_confirmed(
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)
-    first = client.post("/api/v1/chat", json={"message": "我想换台笔记本"})
+    first = client.post("/api/v1/chat", json={"message": opening})
     assert first.status_code == 200
     conversation_id = first.json()["conversation_id"]
     url = f"/api/v1/conversations/{conversation_id}"
@@ -547,9 +547,244 @@ def test_cancelling_a_waiting_plan_allows_a_fresh_task_in_the_same_chat(monkeypa
     assert fresh["checkpoints"][-1]["unmet_requirements"] == ["budget", "use_cases"]
 
 
-def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(monkeypatch, tmp_path):
+def test_four_turn_plan_resolves_budget_battery_and_ports(monkeypatch, tmp_path):
+    configure_chat(monkeypatch, tmp_path)
+    messages = (
+        "我想换台笔记本写代码，内存比上一台大，续航和 USB-C 数量都有硬性下限，等会告诉你。",
+        "9000",
+        "10 小时",
+        "2 个",
+    )
+    calls = []
+    attributes = {
+        "ram_size": ("运行内存", "GB"),
+        "battery_life": ("标称续航", "小时"),
+        "usb_c_ports": ("USB-C 接口数量", "个"),
+    }
+    schema = {"mock": True, "category_id": "laptop", "attributes": [
+        {"key": key, "label": label, "type": "number", "unit": unit, "aliases": []}
+        for key, (label, unit) in attributes.items()
+    ]}
+
+    async def extract(_previous, text, history, _settings):
+        if text == messages[0]:
+            return PurchaseSpecPatch.model_validate({
+                "category": {"value": "笔记本电脑"},
+                "category_schema": schema,
+                "use_cases": [{"value": {"scenario": "写代码"}}],
+                "recommendation_requirements": {
+                    "ram_size": {"kind": "previous_purchase", "evidence": "内存比上一台大"},
+                    "battery_life": {"kind": "unclear", "evidence": "续航和 USB-C 数量都有硬性下限"},
+                    "usb_c_ports": {"kind": "unclear", "evidence": "续航和 USB-C 数量都有硬性下限"},
+                },
+            })
+        field, value, question = {
+            messages[2]: ("battery_life", 10, "标称续航至少需要多少小时？"),
+            messages[3]: ("usb_c_ports", 2, "至少需要几个 USB-C 接口？"),
+        }[text]
+        assert history[-1].content == question
+        return PurchaseSpecPatch.model_validate({
+            "category_schema": schema,
+            "attributes": {field: {"value": {"operator": "gte", "value": value}, "constraint": "hard"}},
+        })
+
+    def mall_response(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path.rsplit("/", 1)[-1])
+        if calls[-1] == "orders":
+            return httpx.Response(200, json=[{
+                "order_id": "last", "category_id": "laptop", "configuration": {"ram_size": 16},
+            }])
+        assert request.url.path == "/api/v1/products"
+        assert dict(request.url.params) == {
+            "category_id": "laptop", "max_price": "9000", "ram_gt": "16", "keyword": "",
+        }
+        return httpx.Response(200, json=[
+            {"sku": sku, "name": sku, "stock": 1, "price": 7000,
+             "attributes": {"ram_size": 32, "battery_life": battery, "usb_c_ports": ports}}
+            for sku, battery, ports in (("A", 12, 2), ("C", 14, 1), ("D", 8, 2))
+        ])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(mall_response)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    async def compare(_settings, plan, candidates):
+        assert plan.checkpoints[-1].spec_version == 4
+        assert [item["sku"] for item in candidates] == ["A"]
+        return RecommendationResult(sku="A", explanation="标称续航 12 小时，有 2 个 USB-C 接口。")
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    monkeypatch.setattr(recommendation, "mall_session", mall_session)
+    monkeypatch.setattr(router, "compare_candidates", compare)
+
+    conversation_id = plan_id = None
+    for index, message in enumerate(messages):
+        response = client.post("/api/v1/chat", json={"message": message, "conversation_id": conversation_id})
+        assert response.status_code == 200
+        conversation_id = response.json()["conversation_id"]
+        plan = client.get(f"/api/v1/conversations/{conversation_id}").json()["recommendation_plans"][0]
+        plan_id = plan_id or plan["plan_id"]
+        assert plan["plan_id"] == plan_id
+        checkpoint = plan["checkpoints"][-1]
+        assert checkpoint["spec_version"] == index + 1
+        assert checkpoint["unmet_requirements"] == ["budget", "battery_life", "usb_c_ports"][index:]
+        assert checkpoint["passed"] is (index == 3)
+        assert sum(check["question"] is not None for check in checkpoint["checks"]) == (index < 3)
+        assert calls == (["orders"] if index < 3 else ["orders", "products"])
+
+    assert plan["status"] == "completed"
+    assert plan["result"]["sku"] == "A"
+    assert [step["result"]["answer"] for step in plan["steps"] if step["action"] == "ask_user"] == list(messages[1:])
+
+
+@pytest.mark.parametrize(("scenario", "question", "answer", "preferences", "direct"), [
+    ("写代码", recommendation.LAPTOP_FOLLOW_UPS["写代码"].question, "轻薄本吧 续航高一点的",
+     ["轻薄", "续航高一点"], False),
+    ("剪辑", "主要剪普通短视频，还是 4K 多轨素材？", "主要剪 4K 多轨素材", ["4K 多轨素材"], False),
+    ("写代码", "你需要经常带电脑出门吗？", "直接推荐吧", [], True),
+])
+def test_laptop_plan_uses_contextual_follow_up(
+    monkeypatch, tmp_path, scenario, question, answer, preferences, direct
+):
+    configure_chat(monkeypatch, tmp_path)
+    opening = "帮我找一台 9000 元以内的笔记本"
+    search_requests = []
+
+    async def extract(_previous, text, history, _settings):
+        if text == opening:
+            return PurchaseSpecPatch.model_validate({
+                "category": {"value": "笔记本电脑"},
+                "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+                    {"key": "battery_life", "label": "标称续航", "type": "number", "unit": "小时", "aliases": []},
+                ]},
+                "budget": {"max_price": 9000},
+            })
+        follow_up = {"question": question, "reason": f"根据{scenario}判断选购侧重点"}
+        if text == scenario:
+            return PurchaseSpecPatch.model_validate({
+                "use_cases": [{"value": {"scenario": scenario}}],
+                "recommendation_follow_up": None if scenario == "写代码" and not direct else follow_up,
+            })
+        assert text == answer and history[-1].content == question
+        return PurchaseSpecPatch.model_validate({
+            "requirements": [
+                {"value": {"attribute": "选购偏好", "value": value}, "constraint": "soft"}
+                for value in preferences
+            ],
+            "direct_recommendation": {"evidence": answer} if direct else None,
+            # Even if extraction proposes another question, a contextual follow-up is asked once.
+            "recommendation_follow_up": follow_up,
+        })
+
+    def products(request: httpx.Request) -> httpx.Response:
+        search_requests.append(request)
+        assert dict(request.url.params) == {"category_id": "laptop", "max_price": "9000", "keyword": ""}
+        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1}])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(products)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    async def compare(_settings, plan, candidates):
+        assert [item["sku"] for item in candidates] == ["A"]
+        assert [fact.value.value for fact in plan.spec.spec.requirements] == preferences
+        assert plan.spec.spec.attributes["battery_life"].preference is None
+        return RecommendationResult(sku="A", explanation="推荐轻行 14 Pro。")
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    monkeypatch.setattr(router, "compare_candidates", compare)
+
+    first_response = client.post("/api/v1/chat", json={"message": opening})
+    assert first_response.status_code == 200, first_response.text
+    first = first_response.json()
+    assert "主要用来做什么" in first["output"]
+    session = {"conversation_id": first["conversation_id"]}
+    url = f"/api/v1/conversations/{first['conversation_id']}"
+    plan_id = client.get(url).json()["recommendation_plans"][0]["plan_id"]
+    second = client.post("/api/v1/chat", json={**session, "message": scenario}).json()
+    assert second["output"] == question
+    assert search_requests == []
+    third = client.post("/api/v1/chat", json={**session, "message": answer}).json()
+    assert "轻行 14 Pro" in third["output"]
+    plan = client.get(url).json()["recommendation_plans"][0]
+    assert plan["plan_id"] == plan_id and plan["status"] == "completed"
+    assert [checkpoint["unmet_requirements"] for checkpoint in plan["checkpoints"]] == [
+        ["use_cases"], ["shopping_preference"], [],
+    ]
+    assert [step["status"] for step in plan["steps"] if step["action"] == "ask_user"] == [
+        "completed", "skipped" if direct else "completed",
+    ]
+    assert len(search_requests) == 1
+
+
+def test_direct_laptop_recommendation_keeps_new_product_requirement(monkeypatch, tmp_path):
+    configure_chat(monkeypatch, tmp_path)
+    message = "我想要一台新的笔记本，直接给我推荐"
+
+    async def extract(_previous, _message, _history, _settings):
+        return PurchaseSpecPatch.model_validate({
+            "category": {"value": "笔记本电脑"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+                {"key": key, "label": label, "type": "number", "unit": unit, "aliases": []}
+                for key, label, unit in (
+                    ("battery_life", "标称续航", "小时"), ("usb_c_ports", "USB-C 接口数量", "个"),
+                )
+            ]},
+            "condition": {"value": "全新", "constraint": "hard"},
+            "direct_recommendation": {"evidence": "直接给我推荐"},
+        })
+
+    def products(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/products"
+        return httpx.Response(200, json=[
+            {"sku": "new", "name": "全新机型", "price": 7499, "stock": 1, "condition": "全新"},
+            {"sku": "used", "name": "二手机型", "price": 4999, "stock": 1, "condition": "二手"},
+            {"sku": "unknown", "name": "状态未记录", "price": 3999, "stock": 1},
+        ])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(products)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    async def compare(_settings, _plan, candidates):
+        assert [item["sku"] for item in candidates] == ["new"]
+        return RecommendationResult(sku="new", explanation="商城标注为全新。")
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    monkeypatch.setattr(router, "compare_candidates", compare)
+    response = client.post("/api/v1/chat", json={"message": message})
+    assert response.status_code == 200
+    detail = client.get(f"/api/v1/conversations/{response.json()['conversation_id']}").json()
+    plan = detail["recommendation_plans"][0]
+    assert plan["status"] == "completed"
+    checks = plan["checkpoints"][-1]["checks"]
+    assert {check["field"] for check in checks if check["skipped"]} == {
+        "budget", "use_cases",
+    }
+    assert next(check["value"] for check in checks if check["field"] == "condition") == "全新"
+    assert [step["action"] for step in plan["steps"]] == ["search_products", "recommend"]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
+    monkeypatch, tmp_path, direct
+):
     configure_chat(monkeypatch, tmp_path)
     message = "我想买台笔记本写代码，最多 8000 元，只要轻行 14 Pro，只从看过的选，内存比上一台大"
+    if direct:
+        message = message.replace("写代码", "") + "，不用追问，直接推荐"
     paths = []
 
     async def extract(_previous, text, _history, _settings):
@@ -560,7 +795,8 @@ def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
                 {"key": "ram_size", "label": "运行内存", "type": "number", "unit": "GB", "aliases": []},
             ]},
             "budget": {"max_price": 8000},
-            "use_cases": [{"value": {"scenario": "写代码"}}],
+            "use_cases": [] if direct else [{"value": {"scenario": "写代码"}}],
+            "direct_recommendation": {"evidence": "不用追问，直接推荐"} if direct else None,
             "requirements": [{
                 "value": {"attribute": "product_model", "value": "轻行 14 Pro"},
                 "constraint": "hard",
@@ -598,7 +834,7 @@ def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
         ) as mall:
             yield MallClient(rest=mall)
 
-    async def compare(_settings, _snapshot, candidates):
+    async def compare(_settings, _plan, candidates):
         assert [item["sku"] for item in candidates] == ["A"]
         return RecommendationResult(sku="A", explanation="内存 32 GB，售价 7499 元。")
 
@@ -626,7 +862,85 @@ def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
     assert completed["plan_id"] == awaiting["plan_id"]
     assert completed["status"] == "completed"
     assert completed["checkpoints"][-1]["passed"] is True
+    assert [check["field"] for check in completed["checkpoints"][-1]["checks"] if check["skipped"]] == (
+        ["use_cases"] if direct else []
+    )
     assert completed["result"]["sku"] == "A"
     assert [call.rsplit("/", 1)[-1] for call in paths] == [
         "orders", "browsing-history", "browsing-history", "products",
     ]
+
+
+@pytest.mark.parametrize("history_status", [200, 503])
+def test_direct_recommendation_resumes_without_asking_for_use_case(
+    monkeypatch, tmp_path, history_status
+):
+    configure_chat(monkeypatch, tmp_path)
+    history_reference = "参考我的浏览记录"
+    message = f"不用再问，{history_reference}直接推荐"
+    requests: list[httpx.Request] = []
+
+    async def extract(_previous, text, _history, _settings):
+        if text == message:
+            return PurchaseSpecPatch.model_validate({
+                "direct_recommendation": {"evidence": text, "history": "browsing_history"},
+                "recommendation_requirements": {
+                    "candidate_scope": {"kind": "recently_viewed", "evidence": history_reference},
+                },
+            })
+        return PurchaseSpecPatch.model_validate({
+            "recommendation_requested": True,
+            "category": {"value": "笔记本电脑"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": []},
+            "budget": {"max_price": 8000},
+        })
+
+    def mall_response(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/browsing-history"):
+            return httpx.Response(history_status, json=[{"product_id": "B", "product_name": "远山 14"}])
+        assert dict(request.url.params) == {"keyword": "", "category_id": "laptop", "max_price": "8000"}
+        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1}])
+
+    @asynccontextmanager
+    async def mall_session(_settings, _transport):
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(mall_response)
+        ) as mall:
+            yield MallClient(rest=mall)
+
+    @asynccontextmanager
+    async def model_client(_settings):
+        yield None
+
+    async def model_json(_client, _config, _prompt, inputs, _max_tokens):
+        assert inputs["skipped_fields"] == ["use_cases"]
+        assert inputs["history_clues"]["recently_viewed"] == (["远山 14"] if history_status == 200 else [])
+        assert [item["sku"] for item in inputs["candidates"]] == ["A"]
+        return '{"sku":"A","explanation":"售价 7,499 元，在你的预算内。"}'
+
+    monkeypatch.setattr(router, "extract_spec", extract)
+    monkeypatch.setattr(router, "mall_session", mall_session)
+    monkeypatch.setattr(recommendation, "mall_session", mall_session)
+    monkeypatch.setattr(recommendation, "model_client", model_client)
+    monkeypatch.setattr(recommendation, "model_json", model_json)
+
+    first = client.post("/api/v1/chat", json={"message": "想买一台 8000 元以内的笔记本"}).json()
+    conversation_id = first["conversation_id"]
+    url = f"/api/v1/conversations/{conversation_id}"
+    waiting = client.get(url).json()["recommendation_plans"][0]
+    assert waiting["checkpoints"][-1]["unmet_requirements"] == ["use_cases"]
+    assert requests == []
+
+    response = client.post("/api/v1/chat", json={"conversation_id": conversation_id, "message": message})
+    assert response.status_code == 200
+    assert "推荐 **轻行 14 Pro**" in response.json()["output"]
+    plan = client.get(url).json()["recommendation_plans"][0]
+    assert plan["plan_id"] == waiting["plan_id"]
+    assert plan["spec"] == waiting["spec"]
+    assert plan["status"] == "completed"
+    assert plan["checkpoints"][-1]["passed"] is True
+    assert plan["checkpoints"][-1]["direct_recommendation"]["evidence"] == message
+    assert next(step for step in plan["steps"] if step["action"] == "ask_user")["status"] == "skipped"
+    assert [choice["target_field"] for choice in plan["choices"] if choice["action"] == "skip_question"] == ["use_cases"]
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["browsing-history", "products"]

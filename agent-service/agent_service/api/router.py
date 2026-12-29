@@ -211,6 +211,18 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
         else None
     )
     checkpoint = plan.checkpoints[-1] if plan and plan.checkpoints else None
+    asked_fields = (
+        {check.field for check in checkpoint.checks if check.question} if checkpoint else set()
+    )
+    awaiting_other_number = any(
+        name == "quantity"
+        or ((attribute := previous.spec.attributes.get(name)) and attribute.type == "number")
+        for name in asked_fields
+    )
+    retrying_lookup = (
+        request.restore_version is None and plan is not None and plan.status == "waiting_for_tool"
+        and request.message.rstrip("。！!") in ("重试", "继续", "继续推荐", "重试查询")
+    )
     if request.restore_version is not None:
         restore = (
             next((item for item in task.versions if item.version == request.restore_version), None)
@@ -222,22 +234,13 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
         extracted = restore.spec
     elif plan and is_cancellation(request.message):
         extracted = PurchaseSpecPatch(shopping_intent="cancel")
-    elif plan and plan.status == "waiting_for_tool" and request.message.rstrip("。！!") in (
-        "重试", "继续", "继续推荐", "重试查询",
-    ):
+    elif retrying_lookup:
         extracted = PurchaseSpecPatch()
     elif plan and plan.status != "cancelled" and (
         budget_update := parse_budget_update(
             request.message,
-            awaiting_budget=bool(
-                checkpoint
-                and "budget" in checkpoint.unmet_requirements
-                and not any(
-                    name == "quantity"
-                    or ((attribute := previous.spec.attributes.get(name)) and attribute.type == "number")
-                    for name in checkpoint.unmet_requirements
-                )
-            ),
+            awaiting_budget="budget" in asked_fields and not awaiting_other_number,
+            awaiting_other_number=awaiting_other_number,
         )
     ):
         extracted = budget_update
@@ -250,22 +253,27 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
     assert session_id is not None
     recommendation = None
     closed_plan = None
+    direct = checkpoint.direct_recommendation if retrying_lookup and checkpoint else None
     # Once in a plan, follow-up requirements and restored versions use the same gated path.
     if isinstance(extracted, PurchaseSpecPatch):
         spec_patch = extracted
         plan_spec = previous.spec
         intent = extracted.shopping_intent
+        if extracted.direct_recommendation and extracted.direct_recommendation.evidence in request.message:
+            direct = extracted.direct_recommendation
         plan_requested = intent == "recommend" or (
             intent == "other"
             and (
                 extracted.recommendation_requested
+                or direct is not None
                 or bool(extracted.recommendation_requirements)
                 or requests_recommendation(request.message)
             )
         )
         plan_update = bool(
             extracted.model_fields_set - {
-                "category_schema", "recommendation_requested", "shopping_intent"
+                "category_schema", "recommendation_requested", "direct_recommendation",
+                "shopping_intent", "recommendation_follow_up",
             }
         )
         switching_category = bool(
@@ -274,7 +282,7 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
             and extracted.category.value != previous.spec.category.value
         )
     else:
-        spec_patch = PurchaseSpecPatch()
+        spec_patch = PurchaseSpecPatch(recommendation_follow_up=None)
         plan_spec = extracted
         intent = "other"
         plan_requested = bool(plan or extracted.recommendation_requirements)
@@ -310,6 +318,7 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
             len(history),
             settings,
             request.mall_transport,
+            direct=direct,
         )
         extracted = recommendation.spec
 
@@ -445,6 +454,9 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
         return
     checkpoint = plan.checkpoints[-1]
     if not checkpoint.passed:
+        if checkpoint.direct_recommendation:
+            yield AgentReply("按现有信息还无法核实你指定的条件，暂时无法给出符合这些条件的推荐。")
+            return
         questions = dict.fromkeys(check.question for check in checkpoint.checks if check.question)
         yield AgentReply("\n".join(questions))
         return
@@ -498,7 +510,7 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
     if products:
         yield AgentStep(name="recommend")
     try:
-        result = await compare_candidates(settings, snapshot, products)
+        result = await compare_candidates(settings, plan, products)
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="推荐结果无效，请重试。") from exc
     plan.result = result

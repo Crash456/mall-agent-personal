@@ -158,6 +158,7 @@ async def extract_spec(
         }
         updates["category_schema"] = schema
         updates["shopping_intent"] = decision.intent
+        updates["recommendation_follow_up"] = raw.recommendation_follow_up
         if category_changed or category_name != previous_name or decision.action == "choose":
             updates["category"] = (
                 FactInput(value=category_name, constraint="hard") if category_name else None

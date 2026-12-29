@@ -166,6 +166,8 @@ async def search_products(context: RunContextWrapper[ShoppingContext]) -> str:
         item for item in products
         if item["stock"] >= (shopping.spec.quantity.value if shopping.spec.quantity else 1)
     ]
+    if required_condition := shopping.spec.required_product_condition():
+        products = [item for item in products if item.get("condition") == required_condition]
     for model in models:
         condition = AttributeCondition(
             operator=model.value.operator,

@@ -50,6 +50,14 @@ _ATTRIBUTES = {
         ),
         CategoryAttribute(key="processor", label="处理器", type="text", aliases=["CPU"]),
         CategoryAttribute(key="graphics", label="显卡", type="text", aliases=["GPU"]),
+        CategoryAttribute(
+            key="battery_life", label="标称续航", type="number", unit="小时",
+            aliases=["续航", "电池续航", "电池使用时间"],
+        ),
+        CategoryAttribute(
+            key="usb_c_ports", label="USB-C 接口数量", type="number", unit="个",
+            aliases=["USB-C 接口", "Type-C 接口", "USB C 接口"],
+        ),
     ],
 }
 

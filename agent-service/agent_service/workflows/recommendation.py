@@ -17,10 +17,11 @@ from agent_service.models.purchase_spec import (
     Budget,
     BudgetPatch,
     BudgetTarget,
+    DirectRecommendation,
     PurchaseSpec,
     PurchaseSpecPatch,
-    PurchaseSpecSnapshot,
     RecommendationBasis,
+    RecommendationFollowUp,
     RecommendationInput,
     accepts_attribute,
     apply_spec_patch,
@@ -69,14 +70,38 @@ RECOMMEND_REQUEST = re.compile(
     r"推荐|帮我(?:挑|选|找)|给我选|(?:^|[，。])\s*(?:我)?(?:想|要|准备|打算)买|"
     r"(?:^|[，。])\s*(?:我)?(?:想|要|准备|打算)?(?:换台|换个|换一台|改买)"
 )
+HISTORY_REFERENCE = re.compile(r"参考|参照|借鉴|结合|优先考虑")
+HISTORY_SCOPE_LIMIT = re.compile(
+    r"(?:只|仅)(?:能|限)?[从在]|仅限|限于|(?:限制|限定)在|只考虑(?:这|我)|"
+    r"[从在][^，。；！？,;!?]{0,45}(?:里|中|范围内)\s*(?:来)?(?:选|挑)|"
+    r"(?:别|不)(?:考虑|推荐)(?:其他|别的)"
+)
 QUESTIONS = {
     "category": "你想选购哪类商品？",
     "budget": "你的预算上限是多少元？也可以给一个大致预算。",
     "candidate_scope": "可以提供你想选的商品 ID，或放开候选范围吗？",
     "ram_size": "你希望运行内存至少是多少 GB？",
     "weight": "你对机身重量有什么要求？",
+    "battery_life": "标称续航至少需要多少小时？",
+    "usb_c_ports": "至少需要几个 USB-C 接口？",
     "use_cases": "这件商品主要用来做什么？",
     "product_model": "你必须选哪个商品型号？可以提供商品全名或 SKU。",
+    "condition": "你接受全新、二手还是翻新的商品？",
+}
+PREFERENCE_FIELD = "shopping_preference"
+LAPTOP_FOLLOW_UPS = {
+    "写代码": RecommendationFollowUp(
+        question="写代码时，你更看重轻便好带，还是经常跑容器、虚拟机等比较吃配置的任务？",
+        reason="区分便携需求和开发负载，便于权衡机身重量、续航和配置",
+    ),
+    "剪辑": RecommendationFollowUp(
+        question="你主要剪普通短视频，还是 4K 多轨素材？",
+        reason="素材类型和规模会影响处理器、内存及显卡的选择",
+    ),
+    "打游戏": RecommendationFollowUp(
+        question="你平时主要玩哪些游戏？",
+        reason="游戏类型会影响对显卡和性能的判断",
+    ),
 }
 
 
@@ -88,12 +113,28 @@ def requests_recommendation(message: str) -> bool:
     return RECOMMEND_REQUEST.search(message) is not None and not is_cancellation(message)
 
 
-def parse_budget_update(message: str, *, awaiting_budget: bool) -> PurchaseSpecPatch | None:
+def laptop_follow_up(spec: PurchaseSpec) -> RecommendationFollowUp | None:
+    if (
+        spec.requirements or spec.priorities or spec.recommendation_requirements.keys() - {"budget"}
+        or any(attribute.preference for attribute in spec.attributes.values())
+    ):
+        return None
+    confirmed = [fact.value.scenario for fact in spec.use_cases if fact.origin == "confirmed"]
+    if len(confirmed) == 1:
+        return LAPTOP_FOLLOW_UPS.get(confirmed[0])
+    return None
+
+
+def parse_budget_update(
+    message: str, *, awaiting_budget: bool, awaiting_other_number: bool = False
+) -> PurchaseSpecPatch | None:
     evidence = message.strip()
     if len(evidence) > 160:
         return None
     match = BUDGET_AMOUNT.fullmatch(" ".join(normalize("NFKC", evidence).split()))
     if not match:
+        return None
+    if awaiting_other_number and not (match["budget"] or match["currency"] or match["unit"]):
         return None
     approximate = bool(match["approx_prefix"] or match["approx_suffix"])
     upper_bound = bool(match["upper"] or match["within"])
@@ -140,6 +181,12 @@ def apply_requirements(
         for key, value in patch.recommendation_requirements.items()
         if value.evidence in message
     }
+    scope = changes.get("candidate_scope")
+    if (
+        scope and scope.kind == "recently_viewed" and HISTORY_REFERENCE.search(scope.evidence)
+        and not HISTORY_SCOPE_LIMIT.search(message)
+    ):
+        changes.pop("candidate_scope")
     weight = patch.attributes.get("weight")
     if (
         "weight" not in changes
@@ -153,6 +200,8 @@ def apply_requirements(
         requirements.pop("budget", None)
     if "use_cases" in patch.model_fields_set:
         requirements.pop("use_cases", None)
+    if "condition" in patch.model_fields_set:
+        requirements.pop("condition", None)
     if patch.category:
         requirements.pop("category", None)
     definitions = previous.attributes
@@ -212,6 +261,8 @@ def apply_requirements(
                 spec.budget = Budget()
             if name == "use_cases":
                 spec.use_cases = []
+            if name == "condition":
+                spec.condition = None
             spec.requirements = [
                 fact for fact in spec.requirements
                 if fact.value.attribute != name
@@ -267,7 +318,9 @@ def resolve_business_requirements(spec: PurchaseSpec, context: PlanContext) -> d
     return evidence
 
 
-def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list[FieldCheck]:
+def check_spec(
+    spec: PurchaseSpec, business_evidence: dict[str, object], *, direct: bool = False
+) -> list[FieldCheck]:
     requirements = spec.recommendation_requirements
     checks: dict[str, FieldCheck] = {}
 
@@ -278,6 +331,7 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
         *,
         required: bool = True,
         question: str | None = None,
+        skippable: bool = False,
     ) -> None:
         basis = requirements.get(field)
         if basis and basis.kind == "unlimited":
@@ -292,20 +346,25 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
         if basis and basis.kind == "unclear":
             value = None
         known = value is not None
+        skipped = direct and skippable and required and not known and basis is None
         checks[field] = FieldCheck(
             field=field,
             state="confirmed" if known else "pending",
-            required=required,
-            passed=known or not required,
+            required=required and not skipped,
+            passed=known or not required or skipped,
+            skipped=skipped,
             value=value,
             evidence=business_evidence.get(field, basis or evidence),
             question=None
-            if known or not required
+            if known or not required or skipped
             else question or QUESTIONS.get(field, f"能具体说明「{field}」需要满足什么条件吗？"),
         )
 
     category_required = spec.category is None or spec.category.origin != "confirmed"
-    evaluate("category", spec.category_id if not category_required else None, spec.category)
+    evaluate(
+        "category", spec.category_id if not category_required else None, spec.category,
+        skippable=spec.category is None,
+    )
     budget = spec.budget
     max_price = budget.max_price if budget.max_price and budget.max_price.origin == "confirmed" else None
     target = budget.target_price if budget.target_price and budget.target_price.origin == "confirmed" else None
@@ -331,7 +390,10 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
             target or interval,
         )
     else:
-        evaluate("budget", max_price.value if max_price else None, max_price)
+        evaluate(
+            "budget", max_price.value if max_price else None, max_price,
+            skippable=budget.max_price is None,
+        )
     evaluate(
         "candidate_scope",
         spec.candidate_product_ids or None,
@@ -349,6 +411,7 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
         [fact.value for fact in use_cases] if has_use_case else None,
         use_cases or None,
         required=laptop or "use_cases" in requirements,
+        skippable=True,
         question=(
             "这台笔记本主要用来做什么？比如办公、写代码、打游戏或剪辑。"
             "如果有偏好的品牌、系列或型号，也可以一起说。"
@@ -358,11 +421,23 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
     )
     for name, attribute in spec.attributes.items():
         fact = attribute.preference
-        if name not in ("ram_size", "weight") and not fact and name not in requirements:
+        if not (fact or name in requirements or name in ("ram_size", "weight")):
             continue
-        required = bool(name in requirements or (fact and fact.constraint == "hard"))
+        hard = fact is not None and fact.constraint == "hard"
         trusted = fact is not None and fact.origin in ("confirmed", "derived")
-        evaluate(name, fact.value if trusted else None, fact, required=required)
+        evaluate(
+            name, fact.value if trusted else None, fact,
+            required=hard or name in requirements,
+        )
+    if spec.condition:
+        hard_condition = spec.condition.constraint == "hard"
+        evaluate(
+            "condition",
+            (spec.required_product_condition() if hard_condition else spec.condition.value)
+            if spec.condition.origin == "confirmed" else None,
+            spec.condition,
+            required=hard_condition or "condition" in requirements,
+        )
     models = spec.required_models()
     if models or "product_model" in requirements:
         model_names = (
@@ -401,7 +476,6 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
         for name, fact in (
             ("限定品牌", spec.brands.only),
             ("排除品牌", spec.brands.excluded),
-            ("商品新旧", spec.condition),
             ("保修", spec.warranty),
             ("送达时间", spec.delivery),
         )
@@ -415,7 +489,7 @@ def check_spec(spec: PurchaseSpec, business_evidence: dict[str, object]) -> list
         }
     )
     for name, fact in unsupported.items():
-        if name in checks and checks[name].passed:
+        if name in checks and checks[name].passed and not checks[name].skipped:
             continue
         evaluate(
             name, evidence=fact, question=f"模拟商城目前无法核验「{name}」，可以放宽这项要求吗？"
@@ -446,6 +520,8 @@ async def prepare_recommendation(
     position: int,
     settings: Settings,
     transport: MallTransport,
+    *,
+    direct: DirectRecommendation | None = None,
 ) -> PreparedRecommendation:
     context = PlanContext(user_id=user_id, turn_id=str(turn_id), user_input=message)
     plan = previous_plan or RecommendationPlan(session_id=session_id, context=context)
@@ -469,24 +545,27 @@ async def prepare_recommendation(
     lookup_failed = False
     for name, kind, context_key, resource, tool, reason in lookups:
         basis = spec.recommendation_requirements.get(name)
-        if not basis or basis.kind != kind or getattr(plan.context, context_key) is not None:
+        required = basis is not None and basis.kind == kind
+        reference = direct is not None and direct.history == context_key
+        if not (required or reference) or getattr(plan.context, context_key) is not None:
             continue
-        if context_key == "orders" and not spec.category_id:
+        if context_key == "orders" and not spec.category_id and not reference:
             continue
+        target_field = name if required else context_key
         plan.choices.append(
             PlanChoice(
                 turn_id=context.turn_id,
-                target_field=name,
+                target_field=target_field,
                 action=tool.name,
-                reason=reason,
+                reason=reason if required else "用户要求参考业务历史来推荐",
             )
         )
         try:
             async with mall_session(settings, transport) as mall:
                 records = await call_tool(tool, ShoppingContext(mall=mall, plan=plan))
         except (httpx.HTTPError, MallMCPToolError, MallMCPUnavailable, TimeoutError, ValueError):
-            lookup_failed = True
-            error = "查询失败，可重试"
+            lookup_failed |= required
+            error = "查询失败，可重试" if required else "参考记录查询失败"
             plan.context.tool_calls.append(
                 ToolCall(
                     turn_id=context.turn_id,
@@ -499,7 +578,7 @@ async def prepare_recommendation(
             )
             plan.steps.append(
                 PlanStep(
-                    turn_id=context.turn_id, action=tool.name, target_field=name,
+                    turn_id=context.turn_id, action=tool.name, target_field=target_field,
                     status="failed", result={"error": error},
                 )
             )
@@ -509,15 +588,53 @@ async def prepare_recommendation(
             PlanStep(
                 turn_id=context.turn_id,
                 action=tool.name,
-                target_field=name,
+                target_field=target_field,
                 status="completed",
                 result=records,
             )
         )
 
-    checks = check_spec(spec, resolve_business_requirements(spec, plan.context))
-    if lookup_failed:
-        for check in checks:
+    checks = check_spec(
+        spec, resolve_business_requirements(spec, plan.context), direct=direct is not None
+    )
+    if "recommendation_follow_up" in patch.model_fields_set:
+        plan.follow_up = patch.recommendation_follow_up
+    ready = all(check.passed for check in checks)
+    follow_up = None
+    preference_step = next(
+        (step for step in plan.steps if step.target_field == PREFERENCE_FIELD), None
+    )
+    if preference_step and preference_step.status == "waiting":
+        if direct:
+            checks.append(FieldCheck(
+                field=PREFERENCE_FIELD, state="pending", required=False, passed=True, skipped=True,
+            ))
+        elif any(
+            getattr(previous, name) != getattr(spec, name)
+            for name in ("use_cases", "requirements", "priorities", "brands", "attributes", "condition")
+        ):
+            checks.append(FieldCheck(
+                field=PREFERENCE_FIELD, state="confirmed", required=False, passed=True,
+                value=message, evidence={"evidence": message},
+            ))
+    elif (
+        not preference_step and not direct and not lookup_failed and ready
+        and spec.category_id == "laptop" and any(
+            fact.origin == "confirmed" and fact.value.priority == "primary" for fact in spec.use_cases
+        )
+    ):
+        follow_up = plan.follow_up or laptop_follow_up(spec)
+        if follow_up:
+            checks.append(FieldCheck(
+                field=PREFERENCE_FIELD, state="pending", passed=False, question=follow_up.question,
+            ))
+    if direct or preference_step or ready:
+        plan.follow_up = None
+    next_question = None if lookup_failed or direct else next(
+        (check for check in checks if check.question), None
+    )
+    for check in checks:
+        if check is not next_question:
             check.question = None
     by_field = {check.field: check for check in checks}
     pending = {
@@ -527,7 +644,10 @@ async def prepare_recommendation(
     }
     for name, step in pending.items():
         check = by_field.get(name)
-        if check and check.passed and check.state != "pending":
+        if check and check.skipped:
+            step.status = "skipped"
+            step.result = {"turn_id": context.turn_id, "reason": "用户要求按已有信息直接推荐"}
+        elif check and check.passed and check.state != "pending":
             step.status = "completed"
             step.result = {
                 "answer": message,
@@ -538,6 +658,15 @@ async def prepare_recommendation(
             step.status = "superseded"
             step.result = {"turn_id": context.turn_id, "reason": "当前 SPEC 不再要求此字段"}
     for check in checks:
+        if check.skipped:
+            plan.choices.append(
+                PlanChoice(
+                    turn_id=context.turn_id,
+                    target_field=check.field,
+                    action="skip_question",
+                    reason="用户要求按已有信息直接推荐",
+                )
+            )
         if not check.question or check.field in pending:
             continue
         plan.choices.append(
@@ -545,7 +674,10 @@ async def prepare_recommendation(
                 turn_id=context.turn_id,
                 target_field=check.field,
                 action="ask_user",
-                reason="当前 SPEC 缺少足以执行的用户条件",
+                reason=(
+                    follow_up.reason if check.field == PREFERENCE_FIELD and follow_up
+                    else "当前 SPEC 缺少足以执行的用户条件"
+                ),
             )
         )
         plan.steps.append(
@@ -566,16 +698,32 @@ async def prepare_recommendation(
                 result={"question": check.question},
             )
         )
-    return PreparedRecommendation(plan, spec, checks)
+    return PreparedRecommendation(plan, spec, checks, direct)
 
 
 async def compare_candidates(
     settings: Settings,
-    spec: PurchaseSpecSnapshot,
+    plan: RecommendationPlan,
     candidates: list[dict],
 ) -> RecommendationResult:
     if not candidates:
         return RecommendationResult(sku=None, explanation="模拟商城里没有同时满足这些条件的商品。")
+    inputs: dict[str, object] = {
+        "spec": plan.spec.spec.model_dump(mode="json"),
+        "candidates": candidates,
+    }
+    checkpoint = plan.checkpoints[-1]
+    if checkpoint.direct_recommendation:
+        inputs["skipped_fields"] = [check.field for check in checkpoint.checks if check.skipped]
+        inputs["history_clues"] = {
+            "recently_viewed": [
+                entry.get("product_name") for entry in (plan.context.browsing_history or [])[:5]
+            ],
+            "past_purchases": [
+                {"product_name": entry.get("product_name"), "configuration": entry.get("configuration")}
+                for entry in (plan.context.orders or [])[:5]
+            ],
+        }
     config = settings.model
     async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
         result = RecommendationResult.model_validate_json(
@@ -583,7 +731,7 @@ async def compare_candidates(
                 client,
                 config,
                 RECOMMENDATION_PROMPT.read_text(encoding="utf-8"),
-                {"spec": spec.spec.model_dump(mode="json"), "candidates": candidates},
+                inputs,
                 config.max_tokens,
             )
         )
