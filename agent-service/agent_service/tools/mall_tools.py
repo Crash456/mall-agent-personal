@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import httpx
 from agents import RunContextWrapper, function_tool
-from pydantic import Field, TypeAdapter
+from agents.tool_context import ToolContext
+from pydantic import Field
 
 from agent_service.models.chat import OrderPreview, ProductSnapshot, ShoppingActivity
 from agent_service.models.purchase_spec import (
@@ -22,11 +23,12 @@ from agent_service.services.mall_client import (
     PRODUCTS_PATH,
     MallClient,
     MallMCPToolError,
-    product_search_parameters,
+    QueryValue,
     user_history_path,
 )
 
-product_list = TypeAdapter(list[ProductSnapshot])
+SearchNumber = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
+SearchText = Annotated[str, Field(min_length=1, max_length=160)]
 
 
 @dataclass
@@ -80,6 +82,8 @@ def matches_attribute(actual: AttributeScalar | None, condition: AttributeCondit
 def match_value(actual: AttributeScalar, expected: object) -> bool:
     if isinstance(actual, str) and isinstance(expected, str):
         return actual.casefold() == expected.casefold()
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
     return actual == expected
 
 
@@ -122,97 +126,137 @@ async def get_browsing_history(context: RunContextWrapper[ShoppingContext]) -> s
     return json.dumps(history, ensure_ascii=False)
 
 
+def hard_numeric_condition(spec: PurchaseSpec, key: str) -> AttributeCondition | None:
+    attribute = spec.attributes.get(key)
+    fact = attribute.preference if attribute else None
+    if fact and fact.constraint == "hard" and type(fact.value.value) in (int, float):
+        return fact.value
+    return None
+
+
+def search_parameters_for_spec(spec: PurchaseSpec) -> dict[str, QueryValue]:
+    parameters: dict[str, QueryValue] = {}
+    if spec.budget.currency == "CNY" and (ceiling := spec.budget.max_price):
+        parameters["max_price"] = floor(ceiling.value)
+    if (ram := hard_numeric_condition(spec, "ram_size")) and ram.operator in ("gt", "gte", "eq"):
+        parameters["ram_gt" if ram.operator == "gt" else "min_memory_gb"] = ram.value
+    if (weight := hard_numeric_condition(spec, "weight")) and weight.operator in ("lte", "eq"):
+        parameters["max_weight_kg"] = weight.value
+    if models := spec.required_models():
+        parameters["keyword"] = str(models[0].value.value)
+    if tags := spec.required_tags():
+        parameters["tags"] = list(dict.fromkeys(str(tag.value.value) for tag in tags))
+    if spec.candidate_product_ids is not None:
+        parameters["product_ids"] = spec.candidate_product_ids
+    if spec.category_id:
+        parameters["category_id"] = spec.category_id
+    return parameters
+
+
+def normalized_key(value: str) -> str:
+    return "".join(normalize("NFKC", value).casefold().split())
+
+
+def satisfies_hard_constraints(item: dict, spec: PurchaseSpec) -> bool:
+    product = ProductSnapshot.model_validate(item)
+    if product.stock < (spec.quantity.value if spec.quantity else 1):
+        return False
+    if spec.category_id and product.category_id != spec.category_id:
+        return False
+    if spec.candidate_product_ids is not None and product.sku not in spec.candidate_product_ids:
+        return False
+    if spec.budget.currency == "CNY":
+        if spec.budget.max_price and product.price > spec.budget.max_price.value:
+            return False
+        if spec.budget.min_price and product.price < spec.budget.min_price.value:
+            return False
+    if spec.condition and spec.condition.constraint == "hard":
+        required_condition = spec.required_product_condition()
+        if required_condition is None or item.get("condition") != required_condition:
+            return False
+    brand = item.get("brand")
+    for fact, excluded in ((spec.brands.only, False), (spec.brands.excluded, True)):
+        if (
+            fact and fact.constraint == "hard" and fact.value
+            and (
+                not brand
+                or (normalized_key(brand) in {normalized_key(v) for v in fact.value}) == excluded
+            )
+        ):
+            return False
+    for model in spec.required_models():
+        condition = AttributeCondition(
+            operator=model.value.operator, value=normalized_key(str(model.value.value))
+        )
+        if not any(matches_attribute(normalized_key(value), condition) for value in (product.sku, product.name)):
+            return False
+    tags = {normalized_key(tag) for tag in item.get("tags", [])}
+    if any(normalized_key(str(fact.value.value)) not in tags for fact in spec.required_tags()):
+        return False
+    return all(
+        matches_attribute(item.get("attributes", {}).get(key), attribute.preference.value)
+        for key, attribute in spec.attributes.items()
+        if attribute.preference and attribute.preference.constraint == "hard"
+    )
+
+
 @function_tool(strict_mode=False, failure_error_function=None)
-async def search_products(context: RunContextWrapper[ShoppingContext]) -> str:
-    """Find recommendation candidates using the current approved purchase SPEC."""
+async def search_products(
+    context: ToolContext[ShoppingContext],
+    max_price: Annotated[int, Field(ge=0, strict=True)] | None = None,
+    min_memory_gb: SearchNumber | None = None,
+    max_weight_kg: SearchNumber | None = None,
+    ram_gt: SearchNumber | None = None,
+    keyword: SearchText | None = None,
+    tags: list[SearchText] | None = None,
+    category_id: SearchText | None = None,
+    product_ids: list[SearchText] | None = None,
+) -> str:
+    """根据已确认的 SPEC 组装模拟商城搜索参数。
+
+    Args:
+        max_price: 人民币整数价格上限，包含该价格。
+        min_memory_gb: 运行内存下限（GB），包含该容量。
+        max_weight_kg: 机身重量上限（kg），包含该重量。
+        ram_gt: 运行内存必须严格大于该容量（GB）。
+        keyword: 用户硬性要求的型号、名称片段或 SKU。
+        tags: 用户明确要求的商品标签，商品须包含全部标签。
+        category_id: SPEC 中已有的商城类目 ID。
+        product_ids: SPEC 已确认的候选 SKU 范围。
+    """
     shopping = context.context
+    plan = shopping.plan
     if (
-        shopping.plan is None
+        plan is None
         or shopping.snapshot is None
         or shopping.snapshot.spec != shopping.spec
-        or not shopping.plan.ready_to_search(shopping.snapshot)
+        or not plan.ready_to_search(shopping.snapshot)
     ):
         raise SearchCheckpointRequired("当前 SPEC 尚未通过推荐检查。")
-    budget = shopping.spec.budget
-    in_cny = budget.currency == "CNY"
-    interval = budget.preferred_range.value if in_cny and budget.preferred_range else None
-    max_price = floor(budget.max_price.value) if in_cny and budget.max_price else None
-    ram = shopping.spec.attributes.get("ram_size")
-    ram_condition = (
-        ram.preference.value
-        if ram and ram.preference and ram.preference.constraint == "hard"
-        else None
-    )
-    models = shopping.spec.required_models()
-    keyword = str(models[0].value.value) if models else ""
-    filters = {}
-    if shopping.spec.candidate_product_ids is not None:
-        filters["product_ids"] = shopping.spec.candidate_product_ids
-    if ram_condition and ram_condition.operator in ("gt", "gte"):
-        filters[f"ram_{ram_condition.operator}"] = ram_condition.value
-    products = await shopping.mall.search_products(
-        max_price,
-        keyword,
-        shopping.spec.category_id,
-        **filters,
-    )
-    shopping.record(
-        "search_products",
-        PRODUCTS_PATH,
-        product_search_parameters(max_price, keyword, shopping.spec.category_id, **filters),
-        products,
-    )
-    products = [
-        item for item in products
-        if item["stock"] >= (shopping.spec.quantity.value if shopping.spec.quantity else 1)
-    ]
-    if required_condition := shopping.spec.required_product_condition():
-        products = [item for item in products if item.get("condition") == required_condition]
-    for model in models:
-        condition = AttributeCondition(
-            operator=model.value.operator,
-            value="".join(normalize("NFKC", str(model.value.value)).split()),
-        )
-        products = [
-            item for item in products
-            if any(
-                matches_attribute("".join(normalize("NFKC", item[key]).split()), condition)
-                for key in ("sku", "name")
-            )
-        ]
-    if in_cny and (minimum := budget.min_price):
-        products = [item for item in products if item["price"] >= minimum.value]
-    preferences = {
-        key: attr.preference for key, attr in shopping.spec.attributes.items() if attr.preference
-    }
-    if preferences:
-        products = [
-            item
-            for item in products
-            if all(
-                matches_attribute(item.get("attributes", {}).get(key), preference.value)
-                for key, preference in preferences.items()
-                if preference.constraint == "hard"
-            )
-        ]
-    target = budget.target_price.value if in_cny and budget.target_price else None
-    if target is None and interval:
-        target = (interval.min + interval.max) / 2
-    products.sort(
-        key=lambda item: (
-            interval is not None and not interval.min <= item["price"] <= interval.max,
-            -sum(
-                matches_attribute(item.get("attributes", {}).get(key), preference.value)
-                for key, preference in preferences.items()
-                if preference.constraint == "soft"
-            ),
-            abs(item["price"] - target) if target is not None else 0,
-        )
-    )
-    context.context.activity.append(
-        ShoppingActivity(name="search_products", products=product_list.validate_python(products))
-    )
-    return json.dumps(products, ensure_ascii=False)
+    args = json.loads(context.tool_arguments)
+    expected = search_parameters_for_spec(shopping.spec)
+    corrected = args != expected
+    # Use the validated form even when the model omitted a hard filter or promoted a preference.
+    parameters = {"max_price": None, "keyword": "", **(expected if corrected else args)}
+    if (
+        shopping.spec.category_id == "laptop"
+        and not {"product_ids", "keyword"} & expected.keys()
+        and plan.context.orders is None
+        and plan.context.browsing_history is None
+    ):
+        parameters["catalog_scope"] = "current"
+    products = await shopping.mall.search_products(**parameters)
+    plan.context.tool_calls.append(ToolCall(
+        turn_id=plan.context.turn_id,
+        name="search_products",
+        path=PRODUCTS_PATH,
+        arguments={key: value for key, value in parameters.items() if value is not None},
+        result=products,
+        tool_arguments_json=context.tool_arguments,
+        arguments_corrected=corrected,
+    ))
+    eligible = [item for item in products if satisfies_hard_constraints(item, shopping.spec)]
+    return json.dumps(eligible, ensure_ascii=False)
 
 
 @function_tool(strict_mode=False)

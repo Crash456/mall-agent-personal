@@ -74,19 +74,26 @@ def create_app(
         product_ids: list[str] | None = None,
         ram_gt: float | None = None,
         ram_gte: float | None = None,
+        min_memory_gb: float | None = None,
+        max_weight_kg: float | None = None,
+        tags: list[str] | None = None,
+        catalog_scope: str | None = None,
     ) -> ProductSearchResult:
-        """按商品名称或 SKU 搜索模拟商品，可指定人民币最高价格。"""
-        params: dict[str, str | int | float | list[str]] = {"keyword": keyword}
-        if max_price is not None:
-            params["max_price"] = max_price
-        if category_id is not None:
-            params["category_id"] = category_id
-        if product_ids is not None:
-            params["product_ids"] = product_ids
-        if ram_gt is not None:
-            params["ram_gt"] = ram_gt
-        if ram_gte is not None:
-            params["ram_gte"] = ram_gte
+        """搜索模拟商品，可按价格、内存、重量、名称、SKU 及商品标签过滤。"""
+        params = {
+            key: value for key, value in {
+                "keyword": keyword,
+                "max_price": max_price,
+                "category_id": category_id,
+                "product_ids": product_ids,
+                "ram_gt": ram_gt,
+                "ram_gte": ram_gte,
+                "min_memory_gb": min_memory_gb,
+                "max_weight_kg": max_weight_kg,
+                "tags": tags,
+                "catalog_scope": catalog_scope,
+            }.items() if value is not None
+        }
         products = await call_mall("GET", "/api/v1/products", params=params)
         return ProductSearchResult.model_validate({"products": products})
 

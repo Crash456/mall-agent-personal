@@ -5,9 +5,14 @@
 - 只输出本轮发生变化的字段。未提及的字段省略，服务端会保留上版。问候、仅查库存、仅对比指定款式价格、确认下单等没有新增采购需求时，输出 `{}`。
 - 用户明确取消某个条件时返回 `null`。用户明确说品牌都行时返回 `{"brands":{"only":[],"preferred":[],"excluded":[]}}`。仅放宽一个品牌条件时只更新对应字段。
 - 列表字段一旦出现，传入该字段更新后的完整列表，保留本轮未取消的条目。上版的使用场景、配置和取舍条目保留各自的 value、origin 与 constraint，省略 source_turn。
+- 「经常出差，轻便优先，其他要求不变」只补充出差场景和便携偏好。若更新 `use_cases`，必须同时复制上版的主要用途和已有次要用途。出差是场景背景，不能取代「写代码」这样的主要用途。
 - 用户明确表述的条件用 confirmed。必需、至少、最多、只能或排除属于 hard，尽量、优先、最好属于 soft。需要推断的条件用 inferred，只有本轮消息提供直接线索时才推断。购物车、商品信息、助理建议和对话中的假设均不能写成用户条件。
 - 用户说「8000 左右」时输出 `{"budget":{"currency":"CNY","target_price":{"amount":8000,"approximate":true}}}`。区间由服务端按 80% 到 105% 计算。只说「希望 8000」可以输出 approximate 为 false。用户明确说「最多 9000」时输出 max_price。区间偏好用 preferred_range，明确的区间边界用 min_price、max_price。币种未说明时继承上版。没有准确金额的「再加一点」不改预算。用户说「预算改成 1 万左右」等明确替换为弹性预算时，用 min_price:null 和 max_price:null 清除旧边界，用户明确保留的边界除外。
 - 使用场景的 priority 用 primary 或 secondary。分别记录量化配置和口语需求，禁止把「轻一点」推断为某个重量数字。只在用户将两个以上条件排序时提取 priorities，按最重要到次要排列。
+- 「轻便优先」「大内存优先」是软性 requirements，可以分别使用「便携性」「内存容量」作为 attribute。把「不用考虑轻便了」对应的旧取舍从 requirements 和 priorities 中移除，保留其他偏好与原有硬性条件。新增「必须至少 32GB」只修改 ram_size 的硬下限，不自动移除独立的「大内存优先」偏好。已经有硬下限时，新增「最好是 32GB」等软偏好用单独的软性 requirement 记录，保留原硬下限。用户明确说「其他要求不变」时尤其要遵守。
+- 「我经常同时运行很多容器」是使用场景。作为现在主要开发负载，用 primary 写入 `use_cases` 或与「写代码」合并，游戏仍为 secondary。场景与软偏好不写入 `recommendation_requirements`，也不生成硬件阈值或待确认的硬条件。
+- 用户明确指定商品必须带某个商城标签时，每个标签用一个 `requirements` 条目，attribute 为 `product_tag`，operator 为 eq，value 为标签原文。用途、偏好或描述不等同于硬性标签。
+- 用户明确要求推荐多少款时，用 `recommendation_count: {"value": 3}` 记录。采购件数与推荐款数是不同字段。「用表格／列表／分段」分别写成 `recommendation_format: {"value": "table"}`、list 或 paragraphs。其他明确的输出要求（如「每款一句话」「重点说重量」）用 `output_instructions: {"value": "用户要求"}`。
 - 类目由服务端维护，输出中省略 category 和 category_schema。category_changed 为 true 且已改买另一类商品时，只提取这次购买的条件。只有用户明确沿用旧任务的预算、用途、品牌或范围时才继承相应条件。上版尚无类目，且本轮确定仍在讨论同一件商品时，可以把用户此前明确说过的条件归入新识别的属性。
 - 对照 category_attributes 提取 attributes，只能使用清单给出的 key。用单个 key 记录修改，未提及的 key 不输出，明确说「颜色不限」时输出 `{"attributes":{"color":null}}`。属性没有匹配的定义或缺少可量化值时，可以保留在 requirements，例如「尽量轻便」。
 - 属性条目使用与通用条件相同的 origin 和 constraint，value 内含 operator 与 value。普通取值用 eq；下限、上限用 gte 和 lte；多个可接受值用 one_of 和数组；排除用 exclude 和单值或数组。文本保留用户原词，如「土豪金」。按属性定义的单位提取数值，存储容量 1 TB 在 Mock 目录中写作 1024 GB，256G 写作 256。memory_size 表示存储容量，ram_size 表示运行内存。不要用手机的存储容量判断电脑的运行内存。
@@ -20,8 +25,10 @@
 - 本轮明确要求把浏览或购买历史当作选品参考时，在 `direct_recommendation` 中分别带上 `"history":"browsing_history"` 或 `"history":"orders"`。只说「直接推荐」时省略 `history`。例如「参考我最近浏览过的商品，不用补问，直接给我推荐一款」只输出 `{"recommendation_requested":true,"direct_recommendation":{"evidence":"参考我最近浏览过的商品，不用补问，直接给我推荐一款","history":"browsing_history"}}`，不输出 `candidate_scope`。「只从我最近浏览过的商品里选」才输出 `candidate_scope: {"kind":"recently_viewed","evidence":"只从我最近浏览过的商品里选"}`。
 - 直接推荐只改变本轮是否补问。保留原有及本轮新增的要求。未知预算、用途或类目继续保持未知，不能填成不限、清除已确认限制，或从历史推断用户当前的硬性条件。
 - 推荐任务中，用户直接声明或修改为单一预算金额，或直接回答预算上限问题时，将金额写入 `budget.max_price`。`k`、`K` 和「千」都表示乘以 1000，`w`、`W` 和「万」表示乘以 10000。含「左右」「大概」「希望」的说法按目标价规则处理。
+- 「预算还是 9000 元」在上版 `max_price.value` 已是 9000 时表示重申，省略 budget。用户同时修改内存时只改内存条件。金额和数值属性必须输出不带引号、不含千位分隔符的 JSON 数字。
 - 回答笔记本用途的短句（如「写代码」「日常办公」）也要写入已确认的 `use_cases`。「偶尔玩游戏」等明确提及的次要用途使用 secondary。没有说明用途时，不根据预算、品牌或型号猜测。明确说「用途不限」时，用 `recommendation_requirements.use_cases` 记录 unlimited 和用户原话。随用途说出的品牌、系列或型号偏好按用户原意记录，优先某个系列或型号可写入软性 `requirements`，不能据此限制候选范围。
 - 对于推荐中的笔记本，结合本轮和上版 SPEC 判断主要用途和已知取舍。如果仍有一个会实质影响选品的开放问题，可以额外输出 `"recommendation_follow_up":{"question":"<一句中文追问>","reason":"<这项取舍会怎样影响当前选品>"}`。预算等关键条件由服务端优先追问，无需在这里重复。用途还未知、用户要求直接推荐、用户已有具体负载或偏好足以选品、或已回答过类似问题时，省略此字段。这个字段只提议一个补问，不写入需求本身。
+- 已给出主要和次要用途并提供具体配置下限时，可以开始比较候选。例如「主要写代码，偶尔玩游戏，内存至少 16GB」无需再追问取舍。
 - 补问要反映用户的实际用途及已知要求。刚回答用途问题且只有「写代码」「剪辑」或「打游戏」这类宽泛场景，尚无其他取舍时，同时提取用途并提出一个补问。写代码可以问经常带着出门还是固定使用，或者是否经常跑虚拟机或多个容器。剪辑可以问主要剪普通短视频还是 4K 多轨素材。打游戏可以问常玩的游戏。结合上下文选最重要的一个，避免要求用户填写没有提过的硬件阈值。候选已明确限定在最近浏览或用户指定的商品中，又有具体配置筛选条件时，已有信息通常足够。
 - 用户明确指定只能买某个商品全名或型号时，写入 `requirements`，例如 `{"value":{"attribute":"product_model","operator":"eq","value":"用户明确指定的型号"},"origin":"confirmed","constraint":"hard"}`。明确要求商品名称包含某个系列才使用 contains。原样保留用户给出的商品名，不自行生成 SKU。
 - 用 `recommendation_requirements` 记录用户明确说出的不限、相对条件、候选范围以及存在歧义或冲突的限制。字典以预算 `budget`、范围 `candidate_scope`、用途 `use_cases`、类目 `category`、类目属性 key 或待核实的需求名称为键。每项至少包括 `kind` 和 `evidence`。`evidence` 必须是本轮用户原话中的连续片段。未提及的键省略，已有内容会保留。

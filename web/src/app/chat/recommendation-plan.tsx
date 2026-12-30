@@ -1,11 +1,25 @@
-import { CircleCheck, CircleDashed, CircleHelp, CircleMinus, ListChecks, LoaderCircle, Route } from "lucide-react";
+import { ArrowDown, Boxes, CircleCheck, CircleDashed, CircleHelp, CircleMinus, ListChecks, LoaderCircle, Route, Search, ShieldCheck, Sparkles } from "lucide-react";
 
+import { formatCny } from "@/lib/orders";
 import { cn } from "@/lib/utils";
 
 import { chatStepLabels, type ChatStep } from "./chat-stream";
-import { formatAttributeCondition, type PurchaseSpecSnapshot } from "./purchase-spec";
+import {
+  formatAttributeCondition,
+  getPreferredBudget,
+  isWithinPreferredBudget,
+  type PurchaseSpecSnapshot,
+} from "./purchase-spec";
 
-type PlanProduct = { sku: string; name: string };
+type PlanProduct = {
+  sku: string;
+  name: string;
+  price?: number;
+  stock?: number;
+  attributes?: Record<string, unknown>;
+};
+type RankedProduct = { sku: string; reason: string; tradeoff: string };
+type RecommendationResult = { sku: string | null; explanation: string; items?: RankedProduct[] };
 type CheckEvidence = {
   evidence?: string;
   user?: { evidence?: string };
@@ -40,12 +54,13 @@ type PlanCheckpoint = {
 };
 type PlanToolCall = {
   turn_id: string;
-  name: "get_user_orders" | "get_browsing_history" | "search_products";
   path: string;
   arguments: Record<string, unknown>;
-  result: Record<string, unknown>[];
   error?: string | null;
-};
+} & (
+  | { name: "get_user_orders" | "get_browsing_history"; result: Record<string, unknown>[] }
+  | { name: "search_products"; result: PlanProduct[]; tool_arguments_json?: string | null; arguments_corrected?: boolean }
+);
 
 type PlanStep = {
   step_id: string;
@@ -54,9 +69,9 @@ type PlanStep = {
   status: "waiting" | "completed" | "superseded" | "skipped" | "failed";
 } & (
   | { action: "get_user_orders" | "get_browsing_history"; result: { product_id: string }[] | { error: string } }
-  | { action: "ask_user"; result: { question?: string; answer?: string; reason?: string } }
+  | { action: "ask_user"; result: { turn_id?: string; question?: string; answer?: string; reason?: string } }
   | { action: "search_products"; result: { products: PlanProduct[] } }
-  | { action: "recommend"; result: { sku: string | null; explanation: string } }
+  | { action: "recommend"; result: RecommendationResult }
 );
 
 export type RecommendationPlan = {
@@ -92,6 +107,7 @@ const fieldLabels: Record<string, string> = {
   weight: "重量",
   quantity: "采购数量",
   product_model: "商品型号",
+  product_tag: "商品标签",
   condition: "商品新旧",
 };
 
@@ -241,7 +257,7 @@ function describeStep(plan: RecommendationPlan, step: PlanStep, products: PlanPr
         title: searchTitle,
         summary: candidates.length === 0
           ? "没有符合条件的候选商品"
-          : `符合 SPEC 的候选 ${candidates.length} 款 · ${ids}${candidates.length > 3 ? " 等" : ""}`,
+          : `${candidates.length} 款通过硬约束校验 · ${ids}${candidates.length > 3 ? " 等" : ""}`,
       };
     }
     case "recommend": {
@@ -251,32 +267,225 @@ function describeStep(plan: RecommendationPlan, step: PlanStep, products: PlanPr
         ...row,
         title: recommendTitle,
         summary: product ? `推荐 ${product.name}（${product.sku}）` : sku ? `推荐 ${sku}` : "没有可推荐的商品",
-        explanation: step.result.explanation,
+        explanation: step.result.items?.length ? undefined : step.result.explanation,
       };
     }
   }
 }
 
-function timeline(plan: RecommendationPlan, currentCheckpoint: PlanCheckpoint | undefined): TimelineRow[] {
-  return plan.checkpoints.flatMap((checkpoint): TimelineRow[] => {
-    const steps = plan.steps.filter((step) => step.turn_id === checkpoint.turn_id);
-    const search = steps.find((step) => step.action === "search_products");
-    const products = search?.result.products ?? [];
-    const lookups = steps.filter((step) => step.action === "get_user_orders" || step.action === "get_browsing_history");
-    const remaining = steps.filter((step) => step.action !== "get_user_orders" && step.action !== "get_browsing_history");
-    const rows = lookups.map((step) => describeStep(plan, step, products));
-    if (checkpoint === currentCheckpoint) {
-      rows.push({
-        id: checkpoint.checkpoint_id,
-        title: "执行 SPEC 推荐条件检查",
-        summary: checkpoint.passed
-          ? `SPEC v${checkpoint.spec_version} 检查通过`
-          : `SPEC v${checkpoint.spec_version} 待确认${checkpoint.unmet_requirements.map((field) => labelForField(plan, field)).join("、")}`,
-        status: checkpoint.passed ? "passed" : "unmet",
-      });
-    }
-    return [...rows, ...remaining.map((step) => describeStep(plan, step, products))];
-  });
+function timeline(
+  plan: RecommendationPlan,
+  steps: PlanStep[],
+  checkpoint: PlanCheckpoint | undefined,
+): TimelineRow[] {
+  const products = steps.find((step) => step.action === "search_products")?.result.products ?? [];
+  const lookups = steps.filter((step) => step.action === "get_user_orders" || step.action === "get_browsing_history");
+  const remaining = steps.filter((step) => step.action !== "get_user_orders" && step.action !== "get_browsing_history");
+  const rows = lookups.map((step) => describeStep(plan, step, products));
+  if (checkpoint) {
+    rows.push({
+      id: checkpoint.checkpoint_id,
+      title: "执行 SPEC 推荐条件检查",
+      summary: checkpoint.passed
+        ? `SPEC v${checkpoint.spec_version} 检查通过`
+        : `SPEC v${checkpoint.spec_version} 待确认${checkpoint.unmet_requirements.map((field) => labelForField(plan, field)).join("、")}`,
+      status: checkpoint.passed ? "passed" : "unmet",
+    });
+  }
+  return [...rows, ...remaining.map((step) => describeStep(plan, step, products))];
+}
+
+function JsonDetails({ label, value }: { label: string; value: string }) {
+  return (
+    <details className="rounded-lg border bg-[var(--surface)] px-2.5 py-2">
+      <summary className="cursor-pointer font-medium">{label}</summary>
+      <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono">{value}</pre>
+    </details>
+  );
+}
+
+type SearchCall = Extract<PlanToolCall, { name: "search_products" }>;
+
+function formatToolArguments(value: string) {
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
+}
+
+function SearchRecord({ call, result, spec }: {
+  call: SearchCall;
+  result?: RecommendationResult;
+  spec?: PurchaseSpecSnapshot;
+}) {
+  const codeStyle = "mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-xl border p-3 font-mono text-[11px] leading-5";
+  const finalItems = result?.items ?? [];
+  const budget = getPreferredBudget(spec);
+  return (
+    <>
+      <div className="space-y-3 border-t px-4 py-4">
+        <h4 className="flex items-center gap-2 font-semibold">
+          <Sparkles className="size-4 text-[var(--violet-strong)]" aria-hidden="true" />
+          1 · 搜索参数
+        </h4>
+        <div>
+          <p className="text-[var(--muted-foreground)]">模型生成的 Tool Arguments</p>
+          {call.tool_arguments_json == null ? (
+            <p className="mt-1.5 text-[var(--muted-foreground)]">这轮没有保存模型原始参数。</p>
+          ) : (
+            <pre className={cn(codeStyle, "bg-[var(--paper)]")}>{formatToolArguments(call.tool_arguments_json)}</pre>
+          )}
+        </div>
+        <ArrowDown className="mx-auto size-4 text-[var(--muted-foreground)]" aria-hidden="true" />
+        <div>
+          <p className="text-[var(--muted-foreground)]">校验后发送给商城接口的参数</p>
+          <pre className={cn(codeStyle, "border-[var(--violet-line)] bg-[var(--violet-wash)] text-[var(--violet-strong)]")}>
+            {JSON.stringify(call.arguments, null, 2)}
+          </pre>
+        </div>
+        {call.arguments_corrected && (
+          <p className="text-[var(--warning)]">已按 SPEC 校验并修正模型参数。</p>
+        )}
+      </div>
+      <div className="space-y-3 border-t px-4 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="flex items-center gap-2 font-semibold">
+            <Boxes className="size-4 text-[var(--blue)]" aria-hidden="true" />
+            2 · 业务接口原始候选
+          </h4>
+          <span className="text-[var(--muted-foreground)]">{call.result.length} 款</span>
+        </div>
+        {call.error ? (
+          <p className="text-[var(--warning)]">{call.error}</p>
+        ) : call.result.length ? (
+          <>
+            <ul className="space-y-2">
+              {call.result.map((product) => {
+                const price = product.price;
+                const within = budget && typeof price === "number"
+                  ? isWithinPreferredBudget(price, budget) : undefined;
+                return (
+                  <li key={product.sku} className="rounded-xl border bg-[var(--paper)] px-3 py-2">
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                      <p className="min-w-0 break-words font-semibold">{product.name}</p>
+                      {typeof price === "number" && (
+                        <p className="shrink-0 font-semibold tabular-nums">{formatCny(price)}</p>
+                      )}
+                    </div>
+                    <p className="mt-0.5 break-words text-[11px] text-[var(--muted-foreground)]">
+                      {product.sku}
+                      {typeof product.attributes?.ram_size === "number" && ` · ${product.attributes.ram_size} GB`}
+                      {typeof product.attributes?.weight === "number" && ` · ${product.attributes.weight} kg`}
+                    </p>
+                    {within !== undefined && (
+                      <p className={cn("text-[11px]", within ? "text-[var(--success)]" : "text-[var(--muted-foreground)]")}>
+                        {within ? "首选预算内" : "首选预算区间外"}
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            <JsonDetails label="查看原始候选 JSON" value={JSON.stringify(call.result, null, 2)} />
+          </>
+        ) : (
+          <p className="text-[var(--muted-foreground)]">接口未返回商品。</p>
+        )}
+      </div>
+      <div className="space-y-3 border-t bg-[var(--success-bg)] px-4 py-4">
+        <h4 className="flex items-center gap-2 font-semibold">
+          <ShieldCheck className="size-4 text-[var(--success)]" aria-hidden="true" />
+          3 · 硬约束复核后的最终推荐
+        </h4>
+        {finalItems.length ? (
+          <ol className="space-y-2">
+            {finalItems.map((item, index) => (
+              <li key={item.sku} className="space-y-1.5 rounded-xl border border-[var(--success-line)] bg-[var(--surface)] px-3 py-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                  <p className="min-w-0 break-words font-semibold">
+                    {index + 1}. {call.result.find((product) => product.sku === item.sku)?.name ?? item.sku}
+                  </p>
+                  <p className="break-all text-[11px] text-[var(--muted-foreground)]">{item.sku}</p>
+                </div>
+                <p className="break-words"><span className="font-medium text-[var(--success)]">理由</span> · {item.reason}</p>
+                <p className="break-words text-[var(--muted-foreground)]">主要取舍 · {item.tradeoff}</p>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="break-words text-[var(--muted-foreground)]">
+            {result ? [result.sku, result.explanation].filter(Boolean).join(" · ") : "等待生成推荐结果。"}
+          </p>
+        )}
+      </div>
+      {spec && (
+        <div className="border-t px-4 py-3">
+          <JsonDetails label="查看本轮 SPEC 快照" value={JSON.stringify(spec, null, 2)} />
+        </div>
+      )}
+    </>
+  );
+}
+
+export function RecommendationTracePanel({ plan, turnSpecs }: {
+  plan: RecommendationPlan;
+  turnSpecs: Record<string, PurchaseSpecSnapshot>;
+}) {
+  const runs = plan.context.tool_calls
+    .filter((call) => call.name === "search_products")
+    .toReversed()
+    .map((call) => {
+      const current = call.turn_id === plan.context.turn_id;
+      const checkpoint = plan.checkpoints.find((item) => item.turn_id === call.turn_id);
+      const step = plan.steps.find((item) => item.turn_id === call.turn_id && item.action === "recommend");
+      const spec = turnSpecs[call.turn_id] ?? (current ? plan.spec : undefined);
+      return {
+        call, current, spec,
+        result: step?.action === "recommend" ? step.result : undefined,
+        version: checkpoint?.spec_version ?? spec?.version,
+      };
+    });
+  const current = runs.find((run) => run.current);
+  const history = runs.filter((run) => !run.current);
+  const version = current?.version ?? plan.spec.version;
+
+  return (
+    <section aria-labelledby="recommendation-trace-heading" className="overflow-hidden rounded-xl border bg-[var(--surface)] text-xs leading-5">
+      <header className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 px-4 py-4">
+        <h3 id="recommendation-trace-heading" className="flex items-center gap-2 text-sm font-semibold">
+          <Search className="size-4 text-[var(--violet-strong)]" aria-hidden="true" />
+          SPEC 驱动推荐记录
+        </h3>
+        {version != null && (
+          <span className="rounded-full border border-[var(--violet-line)] bg-[var(--violet-wash)] px-2 py-0.5 font-medium text-[var(--violet-strong)]">
+            SPEC v{version}
+          </span>
+        )}
+        <p className="w-full text-[var(--muted-foreground)]">
+          {plan.status === "completed" ? "已完成推荐" : planStatus[plan.status]} · 模拟商城
+        </p>
+      </header>
+      {current ? (
+        <SearchRecord key={current.call.turn_id} call={current.call} result={current.result} spec={current.spec} />
+      ) : (
+        <p className="border-t px-4 py-3 text-[var(--muted-foreground)]">本轮暂无商城搜索记录。</p>
+      )}
+      {history.length > 0 && (
+        <details className="space-y-2 border-t px-4 py-3">
+          <summary className="cursor-pointer font-semibold">历史推荐记录 · {history.length} 轮</summary>
+          {history.map(({ call, result, spec, version }) => (
+            <details key={call.turn_id} className="overflow-hidden rounded-xl border">
+              <summary className="cursor-pointer px-3 py-2 font-medium">
+                {version != null ? `SPEC v${version} · ` : ""}接口候选 {call.result.length} 款
+              </summary>
+              <SearchRecord call={call} result={result} spec={spec} />
+            </details>
+          ))}
+        </details>
+      )}
+    </section>
+  );
 }
 
 function ContextStatus({ context }: { context: RecommendationPlan["context"] }) {
@@ -330,9 +539,13 @@ export function RecommendationPlanPanel({ plan, activeStep }: {
   plan: RecommendationPlan;
   activeStep?: ChatStep;
 }) {
-  const checkpoint = plan.checkpoints.at(-1);
-  const rows = timeline(plan, checkpoint);
-  const search = plan.steps.find((step) => step.action === "search_products" && step.turn_id === checkpoint?.turn_id);
+  const { turn_id: turnId } = plan.context;
+  const checkpoint = plan.checkpoints.findLast((item) => item.turn_id === turnId);
+  const steps = plan.steps.filter((step) =>
+    step.turn_id === turnId || (step.action === "ask_user" && step.result.turn_id === turnId)
+  );
+  const rows = timeline(plan, steps, checkpoint);
+  const search = steps.find((step) => step.action === "search_products");
   const checkpointStatus = checkpoint ? (checkpoint.passed ? "通过" : "未通过") : "未检查";
   const summary = [
     { label: "SPEC", value: plan.spec.version === null ? "未保存" : `v${plan.spec.version}` },
@@ -342,7 +555,7 @@ export function RecommendationPlanPanel({ plan, activeStep }: {
   if (
     plan.status === "executing"
     && (activeStep === "search_products" || activeStep === "recommend")
-    && !plan.steps.some((step) => step.turn_id === plan.context.turn_id && step.action === activeStep)
+    && !steps.some((step) => step.action === activeStep)
   ) {
     rows.push({
       id: activeStep,
@@ -392,8 +605,8 @@ export function RecommendationPlanPanel({ plan, activeStep }: {
           <CheckpointDetails plan={plan} checkpoint={checkpoint} />
         </div>
       )}
-      <div className="px-3.5 py-3">
-        <h4 className="mb-2.5 text-xs font-semibold">执行步骤</h4>
+      {rows.length > 0 && <div className="px-3.5 py-3">
+        <h4 className="mb-2.5 text-xs font-semibold">本轮执行步骤</h4>
         <ol className="space-y-2">
           {rows.map((row) => {
             const { icon: Icon, label, tone } = rowStatus[row.status];
@@ -412,7 +625,7 @@ export function RecommendationPlanPanel({ plan, activeStep }: {
             );
           })}
         </ol>
-      </div>
+      </div>}
       <ContextStatus context={plan.context} />
     </section>
   );

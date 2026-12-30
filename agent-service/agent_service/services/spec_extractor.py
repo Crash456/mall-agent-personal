@@ -1,9 +1,11 @@
 import asyncio
 import json
+import logging
 from typing import Literal
 
 import httpx
 from openai import AsyncOpenAI, InternalServerError
+from pydantic import ValidationError
 
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
 from agent_service.models.catalog import CatalogCategory
@@ -20,6 +22,11 @@ from agent_service.services.mall_client import MallCatalogUnavailable, mall_sess
 
 SPEC_PROMPT_PATH = SERVICE_DIR / "prompts" / "purchase-spec.md"
 CATEGORY_PROMPT_PATH = SERVICE_DIR / "prompts" / "purchase-category.md"
+logger = logging.getLogger(__name__)
+
+
+class InvalidSpecExtraction(ValueError):
+    pass
 
 
 class CategoryDecision(SpecModel):
@@ -73,6 +80,32 @@ async def model_json(
     return ""
 
 
+async def extract_json[T: SpecModel](
+    schema: type[T],
+    client: AsyncOpenAI,
+    config: ModelConfig,
+    prompt: str,
+    inputs: dict[str, object],
+    max_tokens: int,
+) -> T:
+    for attempt in (1, 2):
+        content = await model_json(client, config, prompt, inputs, max_tokens)
+        try:
+            return schema.model_validate_json(content)
+        except ValidationError as exc:
+            errors = sorted({error["type"] for error in exc.errors(include_input=False)})
+            logger.warning(
+                "%s output failed validation (attempt %d): %s", schema.__name__, attempt, errors
+            )
+            if attempt == 2:
+                raise InvalidSpecExtraction from exc
+        prompt += (
+            "\n\n上一份输出未通过结构校验。请根据原始输入重新提取完整的本轮变更，"
+            "检查字段名、字段类型和枚举值。数字字段使用 JSON 数字，保留用户明确提出的限制。"
+        )
+    raise AssertionError("Extraction attempts exhausted")
+
+
 async def extract_spec(
     previous: PurchaseSpec, message: str, history: list[ChatMessage], settings: Settings
 ) -> PurchaseSpecPatch:
@@ -91,18 +124,17 @@ async def extract_spec(
             raise MallCatalogUnavailable from exc
         previous_name = previous.category.value if previous.category else None
         existing = match_category(categories, previous.category_id or previous_name)
-        decision = CategoryDecision.model_validate_json(
-            await model_json(
-                client,
-                config,
-                CATEGORY_PROMPT_PATH.read_text(encoding="utf-8"),
-                {
-                    **conversation,
-                    "previous_category": previous_name,
-                    "catalog": [item.model_dump() for item in categories],
-                },
-                min(config.max_tokens, 512),
-            )
+        decision = await extract_json(
+            CategoryDecision,
+            client,
+            config,
+            CATEGORY_PROMPT_PATH.read_text(encoding="utf-8"),
+            {
+                **conversation,
+                "previous_category": previous_name,
+                "catalog": [item.model_dump() for item in categories],
+            },
+            min(config.max_tokens, 512),
         )
         if decision.intent in ("lookup", "cancel"):
             return PurchaseSpecPatch(shopping_intent=decision.intent)
@@ -134,22 +166,21 @@ async def extract_spec(
         baseline = previous.model_dump(mode="json", exclude_none=True)
         if category_changed and previous.category:
             baseline = PurchaseSpec().model_dump(mode="json", exclude_none=True)
-        raw = PurchaseSpecPatch.model_validate_json(
-            await model_json(
-                client,
-                config,
-                SPEC_PROMPT_PATH.read_text(encoding="utf-8"),
-                {
-                    **conversation,
-                    "previous_spec": baseline,
-                    "category": category_name,
-                    "category_changed": category_changed,
-                    "category_attributes": [item.model_dump() for item in schema.attributes]
-                    if schema
-                    else [],
-                },
-                max(config.max_tokens, 2048),
-            )
+        raw = await extract_json(
+            PurchaseSpecPatch,
+            client,
+            config,
+            SPEC_PROMPT_PATH.read_text(encoding="utf-8"),
+            {
+                **conversation,
+                "previous_spec": baseline,
+                "category": category_name,
+                "category_changed": category_changed,
+                "category_attributes": [item.model_dump() for item in schema.attributes]
+                if schema
+                else [],
+            },
+            max(config.max_tokens, 2048),
         )
         updates = {
             key: getattr(raw, key)

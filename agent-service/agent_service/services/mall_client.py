@@ -46,6 +46,10 @@ def product_search_parameters(
     product_ids: list[str] | None = None,
     ram_gt: float | None = None,
     ram_gte: float | None = None,
+    min_memory_gb: float | None = None,
+    max_weight_kg: float | None = None,
+    tags: list[str] | None = None,
+    catalog_scope: str | None = None,
 ) -> dict[str, QueryValue]:
     return {
         name: value
@@ -56,6 +60,10 @@ def product_search_parameters(
             ("product_ids", product_ids),
             ("ram_gt", ram_gt),
             ("ram_gte", ram_gte),
+            ("min_memory_gb", min_memory_gb),
+            ("max_weight_kg", max_weight_kg),
+            ("tags", tags),
+            ("catalog_scope", catalog_scope),
         )
         if value is not None
     }
@@ -111,9 +119,14 @@ class MallClient:
         product_ids: list[str] | None = None,
         ram_gt: float | None = None,
         ram_gte: float | None = None,
+        min_memory_gb: float | None = None,
+        max_weight_kg: float | None = None,
+        tags: list[str] | None = None,
+        catalog_scope: str | None = None,
     ) -> list[dict[str, Any]]:
         params = product_search_parameters(
-            max_price, keyword, category_id, product_ids, ram_gt, ram_gte
+            max_price, keyword, category_id, product_ids, ram_gt, ram_gte,
+            min_memory_gb, max_weight_kg, tags, catalog_scope,
         )
         result = await self._request("search_products", PRODUCTS_PATH, params)
         return result["products"] if self.mcp is not None else result

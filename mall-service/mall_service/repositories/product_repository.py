@@ -9,14 +9,18 @@ _PRODUCTS = [
         stock=12,
         category_id="laptop",
         condition="全新",
+        brand="极光",
+        tags=["开发", "游戏", "独立显卡"],
+        features=["开发与游戏兼顾", "16 英寸屏幕"],
+        use_cases=["软件开发", "偶尔游戏"],
         attributes={
             "color": "银色",
             "memory_size": 1024,
             "ram_size": 32,
             "screen_size": 16,
-            "weight": 1.85,
+            "weight": 1.95,
             "processor": "Core Ultra 7",
-            "graphics": "集成显卡",
+            "graphics": "RTX 5070",
             "battery_life": 10,
             "usb_c_ports": 2,
         },
@@ -24,16 +28,20 @@ _PRODUCTS = [
     Product(
         sku="NB-XP14",
         name="星河 Pro 14",
-        price=8699,
+        price=8299,
         stock=28,
         category_id="laptop",
         condition="全新",
+        brand="星河",
+        tags=["轻便", "开发"],
+        features=["便携机身", "32 GB 运行内存"],
+        use_cases=["移动办公", "日常软件开发"],
         attributes={
             "color": "深空灰",
             "memory_size": 512,
-            "ram_size": 16,
+            "ram_size": 32,
             "screen_size": 14,
-            "weight": 1.35,
+            "weight": 1.38,
             "processor": "Core Ultra 5",
             "graphics": "集成显卡",
             "battery_life": 11,
@@ -43,20 +51,75 @@ _PRODUCTS = [
     Product(
         sku="NB-FG15",
         name="峰岚 Gaming 15",
-        price=9999,
+        price=9699,
         stock=8,
         category_id="laptop",
         condition="全新",
+        brand="峰岚",
+        tags=["游戏", "独立显卡"],
+        features=["配备 RTX 5070 Ti", "偏重的游戏机身"],
+        use_cases=["游戏", "软件开发"],
         attributes={
             "color": "黑色",
             "memory_size": 1024,
             "ram_size": 32,
             "screen_size": 15.6,
-            "weight": 2.3,
+            "weight": 2.35,
             "processor": "Ryzen 7",
-            "graphics": "RTX 4060",
+            "graphics": "RTX 5070 Ti",
             "battery_life": 7,
             "usb_c_ports": 1,
+        },
+    ),
+    Product(
+        sku="NB-YA14",
+        name="云翼 Air 14",
+        price=8699,
+        stock=16,
+        category_id="laptop",
+        condition="全新",
+        brand="云翼",
+        tags=["轻便", "办公"],
+        features=["1.20 kg 机身", "集成显卡"],
+        use_cases=["出差", "移动办公", "轻量开发"],
+        attributes={
+            "color": "银色", "memory_size": 512, "ram_size": 16, "screen_size": 14,
+            "weight": 1.20, "processor": "Core Ultra 5", "graphics": "集成显卡",
+            "battery_life": 13, "usb_c_ports": 2,
+        },
+    ),
+    Product(
+        sku="NB-PD16",
+        name="磐石 Developer 16",
+        price=9499,
+        stock=10,
+        category_id="laptop",
+        condition="全新",
+        brand="磐石",
+        tags=["开发", "大内存"],
+        features=["64 GB 运行内存", "集成显卡"],
+        use_cases=["多容器开发", "本地虚拟机"],
+        attributes={
+            "color": "深灰色", "memory_size": 1024, "ram_size": 64, "screen_size": 16,
+            "weight": 2.10, "processor": "Ryzen 9", "graphics": "集成显卡",
+            "battery_life": 9, "usb_c_ports": 2,
+        },
+    ),
+    Product(
+        sku="NB-TP16",
+        name="天启 Pro 16",
+        price=11999,
+        stock=8,
+        category_id="laptop",
+        condition="全新",
+        brand="天启",
+        tags=["开发", "游戏", "大内存", "独立显卡"],
+        features=["64 GB 运行内存", "配备 RTX 5070"],
+        use_cases=["多容器开发", "游戏"],
+        attributes={
+            "color": "黑色", "memory_size": 2048, "ram_size": 64, "screen_size": 16,
+            "weight": 1.85, "processor": "Core Ultra 9", "graphics": "RTX 5070",
+            "battery_life": 9, "usb_c_ports": 2,
         },
     ),
     Product(
@@ -65,6 +128,7 @@ _PRODUCTS = [
         price=3999,
         stock=15,
         category_id="phone",
+        brand="星河",
         condition="全新",
         attributes={
             "color": "土豪金",
@@ -81,6 +145,7 @@ _PRODUCTS = [
         price=4499,
         stock=9,
         category_id="phone",
+        brand="星河",
         condition="全新",
         attributes={
             "color": "黑色",
@@ -94,8 +159,8 @@ _PRODUCTS = [
 ]
 
 
-def list_all() -> list[Product]:
-    return [*_PRODUCTS, *PRODUCTS]
+def list_all(*, include_history_examples: bool = True) -> list[Product]:
+    return [*_PRODUCTS, *PRODUCTS] if include_history_examples else list(_PRODUCTS)
 
 
 def get(sku: str) -> Product | None:

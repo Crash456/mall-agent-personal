@@ -7,11 +7,73 @@ import { formatCny, type OrderPreview } from "@/lib/orders";
 import { cn } from "@/lib/utils";
 
 import { chatStepLabels, type ShoppingActivity } from "./chat-stream";
+import { isWithinPreferredBudget, type PreferredBudget } from "./purchase-spec";
 
 export type AgentHealth = { model: string; configured: boolean };
 
+function ProductCards({ products, busy, onPrompt, outsideBudget }: {
+  products: ShoppingActivity["products"];
+  busy: boolean;
+  onPrompt: (prompt: string) => void;
+  outsideBudget?: PreferredBudget;
+}) {
+  return (
+    <ul className="space-y-3">
+      {products.map((product) => (
+        <li key={product.sku} className="rounded-xl border bg-[var(--surface)] shadow-sm">
+          <div className="flex items-center gap-3 p-3">
+            {product.category_id === "phone" ? (
+              <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-[var(--violet-wash)] text-[var(--violet-strong)]">
+                <Smartphone className="size-7" aria-hidden="true" />
+              </span>
+            ) : (
+              <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="break-words text-sm font-semibold">{product.name}</p>
+              <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <p className="text-sm font-semibold tabular-nums">{formatCny(product.price)}</p>
+                <p className="text-[11px] text-[var(--muted-foreground)]">{product.sku}</p>
+              </div>
+              <p className={cn("mt-1 text-xs font-medium", product.stock > 0
+                ? "text-[var(--success)]" : "text-[var(--warning)]")}>
+                模拟库存 {product.stock} 件
+              </p>
+              {outsideBudget && (
+                <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
+                  {product.price > outsideBudget.max ? "高于首选预算区间" : "低于首选预算区间"}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-1 border-t px-2 py-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => onPrompt(`帮我再查一下 ${product.name}（${product.sku}）的库存`)}
+            >
+              查库存 <ArrowUpRight aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || product.stock === 0}
+              onClick={() => onPrompt(`我想买 1 台 ${product.name}（${product.sku}）`)}
+            >
+              <ShoppingBag aria-hidden="true" /> 准备下单
+            </Button>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ShoppingResults({
-  activity, preview, busy, visible, onPrompt, purchaseSpec, recommendationPlan, preferredBudget, agentHealth, userId,
+  activity, preview, busy, visible, onPrompt, purchaseSpec, recommendationTrace, recommendationPlan,
+  preferredBudget, agentHealth, userId,
 }: {
   activity?: ShoppingActivity[];
   preview?: OrderPreview;
@@ -19,13 +81,21 @@ export function ShoppingResults({
   visible: boolean;
   onPrompt: (prompt: string) => void;
   purchaseSpec: ReactNode;
+  recommendationTrace?: ReactNode;
   recommendationPlan?: ReactNode;
-  preferredBudget?: { min: number; max: number };
+  preferredBudget?: PreferredBudget;
   agentHealth: AgentHealth | null | undefined;
   userId: string;
 }) {
   const latest = activity?.at(-1);
   const products = latest?.products ?? [];
+  const budget = latest?.name === "search_products" ? preferredBudget : undefined;
+  const visibleProducts = budget
+    ? products.filter((product) => isWithinPreferredBudget(product.price, budget))
+    : products;
+  const outsideBudget = budget
+    ? products.filter((product) => !isWithinPreferredBudget(product.price, budget))
+    : [];
 
   return (
     <aside
@@ -46,76 +116,49 @@ export function ShoppingResults({
         </span>
       </div>
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5 xl:px-6">
-        {recommendationPlan}
+        {recommendationTrace}
         {purchaseSpec}
+        {recommendationPlan}
         <section aria-labelledby="chat-products-heading">
           <div className="mb-3 flex items-start justify-between gap-2">
             <div>
               <h3 id="chat-products-heading" className="text-sm font-semibold">
-                {latest?.name === "get_product_inventory" ? "库存查询结果" : "商品查询结果"}
+                {budget ? "首选预算内的候选"
+                  : latest?.name === "get_product_inventory" ? "库存查询结果"
+                  : latest?.name === "search_products" ? "通过硬约束校验的候选" : "商品查询结果"}
               </h3>
-              <p className="mt-1 text-xs text-[var(--muted-foreground)]">来自 mall-service · 模拟价格与库存</p>
+              <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+                {budget ? `${formatCny(budget.min)}–${formatCny(budget.max)} · 模拟价格与库存`
+                  : "来自 mall-service · 模拟价格与库存"}
+              </p>
             </div>
             {latest && (
               <span className="shrink-0 rounded-full bg-[var(--violet-wash)] px-2 py-1 text-xs font-medium text-[var(--violet-strong)]">
-                {products.length} 款
+                {visibleProducts.length} 款
               </span>
             )}
           </div>
           {latest ? (
             products.length ? (
-              <ul className="space-y-3">
-                {products.map((product) => (
-                  <li key={product.sku} className="rounded-xl border bg-[var(--surface)] shadow-sm">
-                    <div className="flex items-center gap-3 p-3">
-                      {product.category_id === "phone" ? (
-                        <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-[var(--violet-wash)] text-[var(--violet-strong)]">
-                          <Smartphone className="size-7" aria-hidden="true" />
-                        </span>
-                      ) : (
-                        <ProductVisual tone="violet" compact className="shrink-0 bg-[var(--violet-wash)]" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <p className="break-words text-sm font-semibold">{product.name}</p>
-                        <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                          <p className="text-sm font-semibold tabular-nums">{formatCny(product.price)}</p>
-                          <p className="text-[11px] text-[var(--muted-foreground)]">{product.sku}</p>
-                        </div>
-                        <p className={cn("mt-1 text-xs font-medium", product.stock > 0
-                          ? "text-[var(--success)]" : "text-[var(--warning)]")}>
-                          模拟库存 {product.stock} 件
-                        </p>
-                        {latest.name === "search_products" && preferredBudget && (
-                          product.price < preferredBudget.min || product.price > preferredBudget.max
-                        ) && (
-                          <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
-                            {product.price > preferredBudget.max ? "高于首选预算区间" : "低于首选预算区间"}
-                          </p>
-                        )}
-                      </div>
+              <>
+                {visibleProducts.length ? (
+                  <ProductCards products={visibleProducts} busy={busy} onPrompt={onPrompt} />
+                ) : (
+                  <p className="rounded-xl border border-dashed px-3 py-4 text-xs leading-5 text-[var(--muted-foreground)]">
+                    首选预算内没有通过硬约束校验的商品。
+                  </p>
+                )}
+                {budget && outsideBudget.length > 0 && (
+                  <details key={`${budget.min}:${budget.max}`} className="mt-3 rounded-xl border bg-[var(--surface)] p-3">
+                    <summary className="cursor-pointer text-xs font-medium">
+                      查看首选预算区间外的备选 · {outsideBudget.length} 款
+                    </summary>
+                    <div className="mt-3">
+                      <ProductCards products={outsideBudget} outsideBudget={budget} busy={busy} onPrompt={onPrompt} />
                     </div>
-                    <div className="flex flex-wrap items-center justify-end gap-1 border-t px-2 py-2">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => onPrompt(`帮我再查一下 ${product.name}（${product.sku}）的库存`)}
-                      >
-                        查库存 <ArrowUpRight aria-hidden="true" />
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={busy || product.stock === 0}
-                        onClick={() => onPrompt(`我想买 1 台 ${product.name}（${product.sku}）`)}
-                      >
-                        <ShoppingBag aria-hidden="true" /> 准备下单
-                      </Button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+                  </details>
+                )}
+              </>
             ) : (
               <p className="rounded-xl border border-dashed px-3 py-4 text-xs leading-5 text-[var(--muted-foreground)]">
                 没有符合条件的商品。可以调整预算或试试其他关键词。
@@ -150,7 +193,7 @@ export function ShoppingResults({
                       <p className="text-xs font-medium">{chatStepLabels[entry.name]}</p>
                       <p className="mt-1 text-xs leading-5 text-[var(--muted-foreground)]">
                         {entry.name === "search_products"
-                          ? `找到 ${entry.products.length} 款商品`
+                          ? `${entry.products.length} 款通过硬约束校验`
                           : entry.products[0]?.name}
                       </p>
                     </div>

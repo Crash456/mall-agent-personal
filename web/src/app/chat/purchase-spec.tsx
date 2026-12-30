@@ -10,10 +10,11 @@ type Fact<T> = {
   origin: "confirmed" | "inferred" | "derived";
   constraint: "hard" | "soft" | "unknown";
 };
+export type PreferredBudget = { min: number; max: number };
 type Budget = {
   currency: string;
   target_price: Fact<number> | null;
-  preferred_range: Fact<{ min: number; max: number }> | null;
+  preferred_range: Fact<PreferredBudget> | null;
   min_price: Fact<number> | null;
   max_price: Fact<number> | null;
 };
@@ -43,6 +44,9 @@ type PurchaseSpec = {
     unit: string | null;
   }>[];
   priorities: Fact<string>[];
+  recommendation_count?: Fact<number> | null;
+  recommendation_format?: Fact<"paragraphs" | "list" | "table"> | null;
+  output_instructions?: Fact<string> | null;
   quantity: Fact<number> | null;
   delivery: Fact<string> | null;
   condition?: Fact<string> | null;
@@ -54,6 +58,15 @@ export type PurchaseSpecSnapshot = {
   version: number | null;
   spec: PurchaseSpec;
 };
+
+export function getPreferredBudget(snapshot: PurchaseSpecSnapshot | undefined) {
+  const budget = snapshot?.spec.budget;
+  return budget?.currency === "CNY" ? budget.preferred_range?.value : undefined;
+}
+
+export function isWithinPreferredBudget(price: number, budget: PreferredBudget) {
+  return price >= budget.min && price <= budget.max;
+}
 export type PurchaseTask = { id: string; title: string; current_version: number };
 export type PurchaseTaskDetail = PurchaseTask & { versions: { version: number; spec: PurchaseSpec }[] };
 
@@ -129,13 +142,19 @@ function additionalRows(spec: PurchaseSpec): SpecRow[] {
   for (const item of spec.requirements) {
     const { attribute, operator, value, unit } = item.value;
     const display = typeof value === "boolean" ? (value ? "需要" : "不需要") : String(value);
-    const label = attribute === "product_model" ? "商品型号" : attribute;
+    const label = attribute === "product_model" ? "商品型号" : attribute === "product_tag" ? "商品标签" : attribute;
     rows.push(factRow(label, item, compare[operator] + display + (unit ? " " + unit : "")));
   }
   if (spec.priorities.length) {
     rows.push({ label: "取舍顺序", text: spec.priorities.map((item) => item.value).join(" → ") });
   }
   if (spec.quantity) rows.push(factRow("采购数量", spec.quantity, `${spec.quantity.value} 件`));
+  if (spec.recommendation_count) rows.push(factRow("推荐数量", spec.recommendation_count, `${spec.recommendation_count.value} 款`));
+  if (spec.recommendation_format) {
+    const formats = { paragraphs: "分段", list: "列表", table: "表格" };
+    rows.push(factRow("回答格式", spec.recommendation_format, formats[spec.recommendation_format.value]));
+  }
+  if (spec.output_instructions) rows.push(factRow("输出要求", spec.output_instructions, spec.output_instructions.value));
   if (spec.condition) rows.push(factRow("商品新旧", spec.condition, spec.condition.value));
   if (spec.warranty) rows.push(factRow("保修要求", spec.warranty, spec.warranty.value));
   if (spec.urgency) rows.push(factRow("采购时间", spec.urgency, spec.urgency.value));

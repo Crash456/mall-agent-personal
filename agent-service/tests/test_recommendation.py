@@ -1,12 +1,17 @@
 import asyncio
+import json
 
 import httpx
 import pytest
+from openai import AsyncOpenAI
 
+from agent_service.core.config import get_settings
 from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch, PurchaseSpecSnapshot
 from agent_service.models.recommendation import (
+    CandidateRanking,
     PlanCheckpoint,
     PlanContext,
+    RankedProduct,
     RecommendationPlan,
 )
 from agent_service.services.mall_client import MallClient
@@ -15,15 +20,19 @@ from agent_service.tools.mall_tools import (
     ShoppingContext,
     search_products,
 )
+from agent_service.workflows import recommendation
 from agent_service.workflows.recommendation import (
     apply_requirements,
     call_tool,
     check_spec,
+    finalize_recommendation,
     parse_budget_update,
 )
 
 
-@pytest.mark.parametrize("message", ["我的预算 8k", "预算改成 0.8 万元"])
+@pytest.mark.parametrize("message", [
+    "我的预算 8k", "预算改成 0.8 万元", "预算降到 8000 元以内，其他要求不变。",
+])
 def test_direct_budget_revision_replaces_previous_cap(message: str) -> None:
     previous = apply_requirements(
         PurchaseSpec(),
@@ -231,3 +240,187 @@ def test_search_rejects_missing_failed_and_stale_checkpoints_before_http() -> No
             assert [request.url.path for request in requests] == ["/api/v1/products"]
 
     asyncio.run(run())
+
+
+def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkeypatch) -> None:
+    spec = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({
+            "category": {"value": "笔记本电脑", "constraint": "hard"},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+                {"key": key, "label": label, "type": "number", "unit": unit, "aliases": []}
+                for key, label, unit in (("ram_size", "内存", "GB"), ("weight", "重量", "kg"))
+            ]},
+            "budget": {"max_price": 10000},
+            "use_cases": [{"value": {"scenario": "写代码"}}],
+            "attributes": {
+                "ram_size": {"value": {"operator": "gte", "value": 16}, "constraint": "hard"},
+                "weight": {"value": {"operator": "lte", "value": 1.5}, "constraint": "soft"},
+            },
+        }),
+        "买一台一万元以内写代码的笔记本，至少 16GB，最好不超过 1.5kg",
+        "session:0",
+    )
+    snapshot = PurchaseSpecSnapshot(purchase_task_id="task", version=2, spec=spec)
+    plan = RecommendationPlan(
+        spec=snapshot,
+        context=PlanContext(user_id="user", turn_id="turn", user_input="选笔记本"),
+        checkpoints=[PlanCheckpoint(
+            turn_id="turn", purchase_task_id="task", spec_version=2, checks=[],
+            unmet_requirements=[], passed=True,
+        )],
+    )
+    raw_arguments = '{"max_price": 12000, "max_weight_kg": 1.5, "tags": ["游戏"]}'
+    calls = []
+    raw_products = [
+        {"sku": sku, "name": sku, "stock": 1, "price": price, "category_id": "laptop",
+         "attributes": attributes}
+        for sku, price, attributes in (
+            ("valid", 9500, {"ram_size": 32, "weight": 2}),
+            ("over-budget", 12000, {"ram_size": 32}),
+            ("missing-memory", 7000, {}),
+            ("low-memory", 7000, {"ram_size": 8}),
+        )
+    ]
+
+    def model(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["tool_choice"] == "required"
+        assert body["tools"][0]["function"]["name"] == "search_products"
+        assert "min_memory_gb" in body["tools"][0]["function"]["parameters"]["properties"]
+        assert json.loads(body["messages"][-1]["content"]) == spec.model_dump(mode="json")
+        calls.append("model")
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "model": "mock", "created": 0,
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "model-call", "type": "function",
+                    "function": {"name": "search_products", "arguments": raw_arguments},
+                }],
+            }}],
+        })
+
+    def mall(request: httpx.Request) -> httpx.Response:
+        assert calls == ["model"]
+        assert dict(request.url.params) == {
+            "category_id": "laptop", "catalog_scope": "current", "keyword": "",
+            "max_price": "10000", "min_memory_gb": "16",
+        }
+        calls.append("mall")
+        return httpx.Response(200, json=raw_products)
+
+    async def run():
+        monkeypatch.setattr(
+            recommendation, "model_client",
+            lambda _: AsyncOpenAI(
+                base_url="http://model/v1", api_key="test",
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(model)),
+            ),
+        )
+        async with httpx.AsyncClient(
+            base_url="http://mall", transport=httpx.MockTransport(mall)
+        ) as client:
+            products = await recommendation.search_candidates(
+                get_settings(),
+                ShoppingContext(mall=MallClient(rest=client), plan=plan, snapshot=snapshot, spec=spec),
+            )
+        assert products == raw_products[:1]
+        [record] = plan.context.tool_calls
+        assert record.tool_arguments_json == raw_arguments
+        assert record.arguments_corrected
+        assert record.arguments["min_memory_gb"] == 16
+        assert record.arguments["max_price"] == 10000
+        assert not ({"max_weight_kg", "tags"} & record.arguments.keys())
+        assert record.result == raw_products
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("sku", ["invented", "bad-price", "bad-weight", "missing-memory"])
+def test_final_recommendations_fail_closed_on_invalid_products(sku) -> None:
+    spec = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({
+            "budget": {"max_price": 9000},
+            "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
+                {"key": key, "label": key, "type": "number", "aliases": []}
+                for key in ("ram_size", "weight")
+            ]},
+            "attributes": {
+                "ram_size": {"value": {"operator": "gte", "value": 32}, "constraint": "hard"},
+                "weight": {"value": {"operator": "lte", "value": 1.5}, "constraint": "hard"},
+            },
+        }),
+        "预算 9000 元，内存至少 32 GB，重量不超过 1.5 kg",
+        "session:0",
+    )
+    products = [
+        {"sku": sku, "name": sku, "category_id": "laptop", "stock": 1,
+         "price": price, "attributes": attributes}
+        for sku, price, attributes in (
+            ("bad-price", 9001, {"ram_size": 32, "weight": 1.5}),
+            ("bad-weight", 9000, {"ram_size": 32, "weight": 1.51}),
+            ("missing-memory", 9000, {"weight": 1.5}),
+        )
+    ]
+    ranking = CandidateRanking(items=[RankedProduct(sku=sku, reason="理由", tradeoff="取舍")])
+    with pytest.raises(ValueError, match="ineligible"):
+        finalize_recommendation(spec, ranking, products)
+
+
+def test_confirmed_workload_can_reach_ranking_without_a_hardware_threshold() -> None:
+    spec = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({
+            "recommendation_requirements": {
+                "容器场景": {"kind": "confirmed", "evidence": "经常同时运行很多容器"},
+                "显卡": {"kind": "unclear", "evidence": "必须有合适的显卡"},
+            },
+        }),
+        "经常同时运行很多容器，必须有合适的显卡",
+        "session:0",
+    )
+    checks = {check.field: check for check in check_spec(spec, {})}
+    assert "容器场景" in spec.recommendation_requirements
+    assert "容器场景" not in checks
+    assert not checks["显卡"].passed
+
+
+def test_additional_travel_use_preserves_existing_uses_when_user_says_keep_them() -> None:
+    previous = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({"use_cases": [
+            {"value": {"scenario": "写代码", "priority": "primary"}},
+            {"value": {"scenario": "偶尔玩游戏", "priority": "secondary"}},
+        ]}),
+        "主要写代码，偶尔玩游戏",
+        "session:0",
+    )
+    updated = apply_requirements(
+        previous,
+        PurchaseSpecPatch.model_validate({
+            "use_cases": [{"value": {"scenario": "出差", "priority": "secondary"}}],
+        }),
+        "我经常出差，还是轻便优先，其他要求不变。",
+        "session:2",
+    )
+    assert updated.use_cases[:2] == previous.use_cases
+    assert updated.use_cases[-1].value.scenario == "出差"
+
+
+def test_requested_count_and_table_keep_model_ranking_order() -> None:
+    spec = apply_requirements(
+        PurchaseSpec(),
+        PurchaseSpecPatch.model_validate({
+            "recommendation_count": {"value": 2}, "recommendation_format": {"value": "table"},
+        }),
+        "用表格推荐两款",
+        "session:0",
+    )
+    products = [{"sku": sku, "name": sku, "price": 100, "stock": 1} for sku in ("A", "B")]
+    items = [RankedProduct(sku=sku, reason="推荐依据", tradeoff="主要取舍") for sku in ("B", "A")]
+    result = finalize_recommendation(spec, CandidateRanking(items=items), products)
+    assert result.items == items and result.sku == "B"
+    assert result.explanation.splitlines()[2:] == [
+        "| B | ¥100 | 推荐依据 | 主要取舍 |", "| A | ¥100 | 推荐依据 | 主要取舍 |",
+    ]

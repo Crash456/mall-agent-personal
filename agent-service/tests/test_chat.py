@@ -18,10 +18,11 @@ from agent_service.models.chat import (
     ShoppingActivity,
 )
 from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch, PurchaseSpecSnapshot
-from agent_service.models.recommendation import RecommendationResult
+from agent_service.models.recommendation import CandidateRanking, RankedProduct
 from agent_service.services.agent_runtime import AgentReply, AgentStep, TextDelta
 from agent_service.services.conversation_repository import get_conversation_repository
 from agent_service.services.mall_client import MallClient
+from agent_service.tools.mall_tools import search_parameters_for_spec, search_products
 from agent_service.workflows import recommendation
 
 client = TestClient(app)
@@ -39,7 +40,13 @@ def configure_chat(monkeypatch, tmp_path) -> None:
     async def extract_spec(_previous, _message, _history, _settings):
         return PurchaseSpecPatch()
 
+    async def search(_settings, shopping):
+        return await recommendation.call_tool(
+            search_products, shopping, json.dumps(search_parameters_for_spec(shopping.spec))
+        )
+
     monkeypatch.setattr(router, "extract_spec", extract_spec)
+    monkeypatch.setattr(router, "search_candidates", search)
     monkeypatch.setattr(
         router,
         "settings",
@@ -50,6 +57,10 @@ def configure_chat(monkeypatch, tmp_path) -> None:
             }
         ),
     )
+
+
+def ranked(sku: str, reason: str) -> CandidateRanking:
+    return CandidateRanking(items=[RankedProduct(sku=sku, reason=reason, tradeoff="以目录配置为准。")])
 
 
 def test_chat_passes_follow_up_and_history_to_agent(monkeypatch, tmp_path) -> None:
@@ -599,7 +610,7 @@ def test_four_turn_plan_resolves_budget_battery_and_ports(monkeypatch, tmp_path)
             "category_id": "laptop", "max_price": "9000", "ram_gt": "16", "keyword": "",
         }
         return httpx.Response(200, json=[
-            {"sku": sku, "name": sku, "stock": 1, "price": 7000,
+            {"sku": sku, "name": sku, "stock": 1, "price": 7000, "category_id": "laptop",
              "attributes": {"ram_size": 32, "battery_life": battery, "usb_c_ports": ports}}
             for sku, battery, ports in (("A", 12, 2), ("C", 14, 1), ("D", 8, 2))
         ])
@@ -614,7 +625,7 @@ def test_four_turn_plan_resolves_budget_battery_and_ports(monkeypatch, tmp_path)
     async def compare(_settings, plan, candidates):
         assert plan.checkpoints[-1].spec_version == 4
         assert [item["sku"] for item in candidates] == ["A"]
-        return RecommendationResult(sku="A", explanation="标称续航 12 小时，有 2 个 USB-C 接口。")
+        return ranked(sku="A", reason="标称续航 12 小时，有 2 个 USB-C 接口。")
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)
@@ -682,8 +693,10 @@ def test_laptop_plan_uses_contextual_follow_up(
 
     def products(request: httpx.Request) -> httpx.Response:
         search_requests.append(request)
-        assert dict(request.url.params) == {"category_id": "laptop", "max_price": "9000", "keyword": ""}
-        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1}])
+        assert dict(request.url.params) == {
+            "category_id": "laptop", "max_price": "9000", "keyword": "", "catalog_scope": "current",
+        }
+        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1, "category_id": "laptop"}])
 
     @asynccontextmanager
     async def mall_session(_settings, _transport):
@@ -696,7 +709,7 @@ def test_laptop_plan_uses_contextual_follow_up(
         assert [item["sku"] for item in candidates] == ["A"]
         assert [fact.value.value for fact in plan.spec.spec.requirements] == preferences
         assert plan.spec.spec.attributes["battery_life"].preference is None
-        return RecommendationResult(sku="A", explanation="推荐轻行 14 Pro。")
+        return ranked(sku="A", reason="推荐轻行 14 Pro。")
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)
@@ -745,9 +758,9 @@ def test_direct_laptop_recommendation_keeps_new_product_requirement(monkeypatch,
     def products(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/v1/products"
         return httpx.Response(200, json=[
-            {"sku": "new", "name": "全新机型", "price": 7499, "stock": 1, "condition": "全新"},
-            {"sku": "used", "name": "二手机型", "price": 4999, "stock": 1, "condition": "二手"},
-            {"sku": "unknown", "name": "状态未记录", "price": 3999, "stock": 1},
+            {"sku": "new", "name": "全新机型", "price": 7499, "stock": 1, "condition": "全新", "category_id": "laptop"},
+            {"sku": "used", "name": "二手机型", "price": 4999, "stock": 1, "condition": "二手", "category_id": "laptop"},
+            {"sku": "unknown", "name": "状态未记录", "price": 3999, "stock": 1, "category_id": "laptop"},
         ])
 
     @asynccontextmanager
@@ -759,7 +772,7 @@ def test_direct_laptop_recommendation_keeps_new_product_requirement(monkeypatch,
 
     async def compare(_settings, _plan, candidates):
         assert [item["sku"] for item in candidates] == ["new"]
-        return RecommendationResult(sku="new", explanation="商城标注为全新。")
+        return ranked(sku="new", reason="商城标注为全新。")
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)
@@ -823,7 +836,7 @@ def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
         assert request.url.params["max_price"] == "8000"
         assert request.url.params["keyword"] == "轻行 14 Pro"
         return httpx.Response(200, json=[
-            {"sku": sku, "name": name, "stock": 1, "price": 7499, "attributes": {"ram_size": 32}}
+            {"sku": sku, "name": name, "stock": 1, "price": 7499, "category_id": "laptop", "attributes": {"ram_size": 32}}
             for sku, name in (("A", "轻行 14 Pro"), ("B", "轻行 14 Pro Max"))
         ])
 
@@ -836,7 +849,7 @@ def test_lookup_failure_keeps_completed_history_and_resumes_before_model_search(
 
     async def compare(_settings, _plan, candidates):
         assert [item["sku"] for item in candidates] == ["A"]
-        return RecommendationResult(sku="A", explanation="内存 32 GB，售价 7499 元。")
+        return ranked(sku="A", reason="内存 32 GB，售价 7499 元。")
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)
@@ -899,8 +912,11 @@ def test_direct_recommendation_resumes_without_asking_for_use_case(
         requests.append(request)
         if request.url.path.endswith("/browsing-history"):
             return httpx.Response(history_status, json=[{"product_id": "B", "product_name": "远山 14"}])
-        assert dict(request.url.params) == {"keyword": "", "category_id": "laptop", "max_price": "8000"}
-        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1}])
+        expected = {"keyword": "", "category_id": "laptop", "max_price": "8000"}
+        if history_status != 200:
+            expected["catalog_scope"] = "current"
+        assert dict(request.url.params) == expected
+        return httpx.Response(200, json=[{"sku": "A", "name": "轻行 14 Pro", "price": 7499, "stock": 1, "category_id": "laptop"}])
 
     @asynccontextmanager
     async def mall_session(_settings, _transport):
@@ -917,7 +933,7 @@ def test_direct_recommendation_resumes_without_asking_for_use_case(
         assert inputs["skipped_fields"] == ["use_cases"]
         assert inputs["history_clues"]["recently_viewed"] == (["远山 14"] if history_status == 200 else [])
         assert [item["sku"] for item in inputs["candidates"]] == ["A"]
-        return '{"sku":"A","explanation":"售价 7,499 元，在你的预算内。"}'
+        return '{"items":[{"sku":"A","reason":"售价 7,499 元，在你的预算内。","tradeoff":"用途未确认。"}]}'
 
     monkeypatch.setattr(router, "extract_spec", extract)
     monkeypatch.setattr(router, "mall_session", mall_session)

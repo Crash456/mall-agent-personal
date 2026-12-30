@@ -6,7 +6,7 @@ from unicodedata import normalize
 from uuid import UUID, uuid4
 
 import httpx
-from agents import FunctionTool
+from agents import Agent, FunctionTool, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner
 from agents.tool_context import ToolContext
 
 from agent_service.core.config import SERVICE_DIR, Settings
@@ -28,6 +28,7 @@ from agent_service.models.purchase_spec import (
     make_fact,
 )
 from agent_service.models.recommendation import (
+    CandidateRanking,
     FieldCheck,
     PlanChoice,
     PlanContext,
@@ -45,16 +46,23 @@ from agent_service.services.mall_client import (
     user_history_path,
 )
 from agent_service.services.spec_extractor import model_json
-from agent_service.tools.mall_tools import ShoppingContext, get_browsing_history, get_user_orders
+from agent_service.tools.mall_tools import (
+    ShoppingContext,
+    get_browsing_history,
+    get_user_orders,
+    satisfies_hard_constraints,
+    search_products,
+)
 
 RECOMMENDATION_PROMPT = SERVICE_DIR / "prompts" / "recommendation-result.md"
+SEARCH_PROMPT = SERVICE_DIR / "prompts" / "recommendation-search.md"
 UNLIMITED_WEIGHT_CLAUSE = re.compile(
     r"(?:^|[，,。；;！？!?\n])\s*"
     r"((?:对\s*)?(?:机身\s*)?重量\s*(?:无所谓|不限|没有?要求)|不限制\s*(?:机身\s*)?重量)"
     r"(?=\s*(?:[，,。；;！？!?\n]|$))"
 )
 BUDGET_AMOUNT = re.compile(
-    r"(?P<budget>(?:我的\s*)?预算\s*(?:(?P<replace>改成|改为|改到|调整到)|是|为|:)?\s*)?"
+    r"(?P<budget>(?:我的\s*)?预算\s*(?:(?P<replace>改成|改为|改到|调整到|降到|提高到)|是|为|:)?\s*)?"
     r"(?P<upper>最多|至多|不超过|最高|上限[是为]?)?\s*"
     r"(?P<approx_prefix>大概|大约|约)?\s*(?P<currency>人民币\s*)?"
     r"(?P<amount>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
@@ -62,6 +70,8 @@ BUDGET_AMOUNT = re.compile(
     r"\s*(?P<within>以内|以下)?\s*(?P<approx_suffix>左右|上下)?\s*吧?\s*[。!]?"
 )
 AMOUNT_SCALE = {"k": 1000, "千": 1000, "w": 10000, "万": 10000}
+KEEP_OTHER_REQUIREMENTS = re.compile(r"[,，]\s*其他(?:要求|条件)不变[。！!]?\s*$")
+USE_CASE_REVISION = re.compile(r"不再|不用|不玩|不考虑|取消|改用|只用|仅用|用途不限")
 CANCEL_RECOMMENDATION = re.compile(
     r"(?:我\s*)?(?:先不买了|不买了|取消(?:这次|本次)?(?:推荐|选购|采购)|停止推荐)"
     r"(?:[，,、\s]+取消(?:这次|本次)?(?:推荐|选购|采购))?[。！!\s]*"
@@ -89,6 +99,7 @@ QUESTIONS = {
     "condition": "你接受全新、二手还是翻新的商品？",
 }
 PREFERENCE_FIELD = "shopping_preference"
+HARD_REQUIREMENT_WORDS = re.compile(r"必须|至少|不得|不能|只要|不超过|上限|下限|硬性")
 LAPTOP_FOLLOW_UPS = {
     "写代码": RecommendationFollowUp(
         question="写代码时，你更看重轻便好带，还是经常跑容器、虚拟机等比较吃配置的任务？",
@@ -113,13 +124,22 @@ def requests_recommendation(message: str) -> bool:
     return RECOMMEND_REQUEST.search(message) is not None and not is_cancellation(message)
 
 
-def laptop_follow_up(spec: PurchaseSpec) -> RecommendationFollowUp | None:
+def laptop_follow_up(
+    spec: PurchaseSpec, suggested: RecommendationFollowUp | None = None
+) -> RecommendationFollowUp | None:
+    confirmed = [fact.value.scenario for fact in spec.use_cases if fact.origin == "confirmed"]
+    if len(confirmed) > 1 and any(
+        attr.preference and attr.preference.constraint == "hard"
+        for attr in spec.attributes.values()
+    ):
+        return None
+    if suggested:
+        return suggested
     if (
         spec.requirements or spec.priorities or spec.recommendation_requirements.keys() - {"budget"}
         or any(attribute.preference for attribute in spec.attributes.values())
     ):
         return None
-    confirmed = [fact.value.scenario for fact in spec.use_cases if fact.origin == "confirmed"]
     if len(confirmed) == 1:
         return LAPTOP_FOLLOW_UPS.get(confirmed[0])
     return None
@@ -131,7 +151,8 @@ def parse_budget_update(
     evidence = message.strip()
     if len(evidence) > 160:
         return None
-    match = BUDGET_AMOUNT.fullmatch(" ".join(normalize("NFKC", evidence).split()))
+    amount_text = KEEP_OTHER_REQUIREMENTS.sub("", evidence)
+    match = BUDGET_AMOUNT.fullmatch(" ".join(normalize("NFKC", amount_text).split()))
     if not match:
         return None
     if awaiting_other_number and not (match["budget"] or match["currency"] or match["unit"]):
@@ -245,6 +266,17 @@ def apply_requirements(
         requirements[name] = RecommendationBasis(**change.model_dump(), source_turn=source)
 
     spec = apply_spec_patch(previous, patch, source)
+    if (
+        KEEP_OTHER_REQUIREMENTS.search(message)
+        and not USE_CASE_REVISION.search(message)
+        and spec.category_id == previous.category_id
+        and all(fact.value.priority == "secondary" for fact in spec.use_cases)
+    ):
+        current_scenarios = {fact.value.scenario for fact in spec.use_cases}
+        spec.use_cases = [
+            *(fact for fact in previous.use_cases if fact.value.scenario not in current_scenarios),
+            *spec.use_cases,
+        ]
     if spec.category_id != previous.category_id and previous.category_id:
         requirements = {
             key: value
@@ -450,7 +482,18 @@ def check_spec(
             ) else None
         )
         evaluate("product_model", model_names, models or None)
+    if tags := spec.required_tags():
+        valid_tags = all(
+            fact.origin == "confirmed" and fact.value.operator == "eq"
+            and isinstance(fact.value.value, str)
+            for fact in tags
+        )
+        evaluate("product_tag", [fact.value.value for fact in tags] if valid_tags else None, tags)
     for name in sorted(requirements.keys() - checks.keys()):
+        basis = requirements[name]
+        if basis.kind == "confirmed" and not HARD_REQUIREMENT_WORDS.search(basis.evidence):
+            # A confirmed workload can inform ranking without being an unresolved constraint.
+            continue
         evaluate(name)
 
     ram_basis = requirements.get("ram_size")
@@ -474,8 +517,6 @@ def check_spec(
     unsupported = {
         name: fact
         for name, fact in (
-            ("限定品牌", spec.brands.only),
-            ("排除品牌", spec.brands.excluded),
             ("保修", spec.warranty),
             ("送达时间", spec.delivery),
         )
@@ -485,7 +526,7 @@ def check_spec(
         {
             fact.value.attribute: fact for fact in spec.requirements
             if fact.constraint == "hard"
-            and fact.value.attribute.casefold() not in MODEL_REQUIREMENT_NAMES
+            and fact.value.attribute.casefold() not in MODEL_REQUIREMENT_NAMES | {"product_tag"}
         }
     )
     for name, fact in unsupported.items():
@@ -497,8 +538,9 @@ def check_spec(
     return list(checks.values())
 
 
-async def call_tool(tool: FunctionTool, shopping: ShoppingContext) -> list[dict]:
-    arguments = "{}"
+async def call_tool(
+    tool: FunctionTool, shopping: ShoppingContext, arguments: str = "{}"
+) -> list[dict]:
     context = ToolContext(
         context=shopping,
         tool_name=tool.name,
@@ -507,6 +549,37 @@ async def call_tool(tool: FunctionTool, shopping: ShoppingContext) -> list[dict]
     )
     payload = await tool.on_invoke_tool(context, arguments)
     return json.loads(payload)
+
+
+async def search_candidates(settings: Settings, shopping: ShoppingContext) -> list[dict]:
+    config = settings.model
+    async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
+        agent = Agent(
+            name="SPEC 商品搜索",
+            instructions=SEARCH_PROMPT.read_text(encoding="utf-8"),
+            model=OpenAIChatCompletionsModel(model=config.name, openai_client=client),
+            model_settings=ModelSettings(
+                tool_choice="required",
+                parallel_tool_calls=False,
+                extra_body={**config.extra_body, "max_tokens": config.max_tokens},
+            ),
+            tools=[search_products],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        result = await Runner.run(
+            agent,
+            input=shopping.spec.model_dump_json(),
+            context=shopping,
+            max_turns=config.max_turns,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+    plan = shopping.plan
+    if not plan or not isinstance(result.final_output, str) or not any(
+        call.name == "search_products" and call.turn_id == plan.context.turn_id
+        for call in plan.context.tool_calls
+    ):
+        raise ValueError("Model did not execute the search tool")
+    return json.loads(result.final_output)
 
 
 async def prepare_recommendation(
@@ -623,7 +696,7 @@ async def prepare_recommendation(
             fact.origin == "confirmed" and fact.value.priority == "primary" for fact in spec.use_cases
         )
     ):
-        follow_up = plan.follow_up or laptop_follow_up(spec)
+        follow_up = laptop_follow_up(spec, plan.follow_up)
         if follow_up:
             checks.append(FieldCheck(
                 field=PREFERENCE_FIELD, state="pending", passed=False, question=follow_up.question,
@@ -705,12 +778,21 @@ async def compare_candidates(
     settings: Settings,
     plan: RecommendationPlan,
     candidates: list[dict],
-) -> RecommendationResult:
+) -> CandidateRanking:
     if not candidates:
-        return RecommendationResult(sku=None, explanation="模拟商城里没有同时满足这些条件的商品。")
+        return CandidateRanking(items=[])
+    spec = plan.spec.spec
+    count = spec.recommendation_count.value if spec.recommendation_count else 1
+    search_call = next(
+        (call for call in reversed(plan.context.tool_calls)
+         if call.name == "search_products" and call.turn_id == plan.context.turn_id),
+        None,
+    )
     inputs: dict[str, object] = {
-        "spec": plan.spec.spec.model_dump(mode="json"),
-        "candidates": candidates,
+        "spec": spec.model_dump(mode="json"),
+        "candidates": search_call.result if search_call else candidates,
+        "eligible_skus": [item["sku"] for item in candidates],
+        "max_recommendations": count,
     }
     checkpoint = plan.checkpoints[-1]
     if checkpoint.direct_recommendation:
@@ -726,15 +808,54 @@ async def compare_candidates(
         }
     config = settings.model
     async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
-        result = RecommendationResult.model_validate_json(
+        return CandidateRanking.model_validate_json(
             await model_json(
                 client,
                 config,
                 RECOMMENDATION_PROMPT.read_text(encoding="utf-8"),
                 inputs,
-                config.max_tokens,
+                max(config.max_tokens, min(len(candidates), count) * 350),
             )
         )
-    if not result.explanation or not any(item["sku"] == result.sku for item in candidates):
-        raise ValueError("Invalid recommendation returned by model")
-    return result
+
+
+def finalize_recommendation(
+    spec: PurchaseSpec, ranking: CandidateRanking, candidates: list[dict]
+) -> RecommendationResult:
+    items = ranking.items
+    if not items:
+        explanation = "模拟商城里没有找到能确认满足全部硬性条件的商品。"
+        if spec.budget.max_price and spec.attributes.get("ram_size"):
+            explanation += "你愿意调整预算或内存要求吗？"
+        return RecommendationResult(sku=None, explanation=explanation)
+    products = {item["sku"]: item for item in candidates}
+    ids = [item.sku for item in items]
+    count = spec.recommendation_count.value if spec.recommendation_count else 1
+    if len(ids) > count or len(ids) != len(set(ids)) or any(
+        sku not in products or not satisfies_hard_constraints(products[sku], spec) for sku in ids
+    ):
+        raise ValueError("Recommendation contains invalid, duplicate or ineligible entries")
+    rows = [
+        (products[item.sku]["name"], f"¥{products[item.sku]['price']:,}", item.reason, item.tradeoff)
+        for item in items
+    ]
+    output_format = spec.recommendation_format.value if spec.recommendation_format else "paragraphs"
+    if output_format == "table":
+        table = ["| 商品 | 价格 | 推荐理由 | 主要取舍 |", "| --- | --- | --- | --- |"]
+        for row in rows:
+            cells = [" ".join(cell.splitlines()).replace("|", r"\|") for cell in row]
+            table.append("| " + " | ".join(cells) + " |")
+        output = "\n".join(table)
+    elif output_format == "list":
+        output = "\n".join(
+            f"{index}. **{name}**（{price}）{reason} 主要取舍：{tradeoff}"
+            for index, (name, price, reason, tradeoff) in enumerate(rows, start=1)
+        )
+    else:
+        output = "\n\n".join(
+            f"推荐 **{name}**。售价 {price}。{reason}\n\n主要取舍：{tradeoff}"
+            for name, price, reason, tradeoff in rows
+        )
+    if len(items) < count:
+        output += f"\n\n本轮找到 {len(items)} 款可推荐商品。"
+    return RecommendationResult(sku=ids[0], explanation=output, items=items)

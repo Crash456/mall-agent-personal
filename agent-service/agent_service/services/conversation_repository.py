@@ -217,6 +217,8 @@ class ConversationRepository:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             now = datetime.now(UTC).isoformat()
+            if plan is not None and plan.status == "completed":
+                self._require_current_plan_spec(connection, plan)
             conversation_id = self._append_messages(
                 connection,
                 conversation_id,
@@ -466,7 +468,25 @@ class ConversationRepository:
             ).fetchone()[0]
             if count != turn.position + 1:
                 raise ConversationConflictError(turn.conversation_id)
+            self._require_current_plan_spec(connection, plan)
+            saved_plan = connection.execute(
+                "SELECT plan FROM recommendation_plans WHERE plan_id = ?", (plan.plan_id,)
+            ).fetchone()
+            if saved_plan and any(
+                step.action == "search_products" and step.turn_id == str(turn.turn_id)
+                for step in RecommendationPlan.model_validate_json(saved_plan["plan"]).steps
+            ):
+                raise ConversationConflictError(turn.conversation_id)
             self._write_plan(connection, plan, datetime.now(UTC).isoformat())
+
+    @staticmethod
+    def _require_current_plan_spec(connection: sqlite3.Connection, plan: RecommendationPlan) -> None:
+        task_id = plan.spec.purchase_task_id
+        row = connection.execute(
+            "SELECT current_version FROM purchase_tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if not row or row["current_version"] != plan.spec.version:
+            raise PurchaseTaskConflictError(task_id)
 
 
 @lru_cache

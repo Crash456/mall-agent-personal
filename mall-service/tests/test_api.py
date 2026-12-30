@@ -23,7 +23,7 @@ def test_health_check() -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["service"] == "mall-service"
-    assert payload["product_count"] == 9
+    assert payload["product_count"] == 12
 
 
 def test_mock_cart_uses_catalog_product() -> None:
@@ -56,7 +56,7 @@ def test_filter_products() -> None:
     response = client.get("/api/v1/products", params={"max_price": 9000, "category_id": "laptop"})
 
     assert response.status_code == 200
-    assert [product["sku"] for product in response.json()] == ["NB-XP14", "A", "B", "C", "D"]
+    assert [product["sku"] for product in response.json()] == ["NB-XP14", "NB-YA14", "A", "B", "C", "D"]
 
 
 def test_category_attributes_are_typed_and_match_mock_products() -> None:
@@ -106,14 +106,14 @@ def test_named_product_lookup_requires_a_full_match() -> None:
 
 def test_confirm_and_pay_order_are_retryable() -> None:
     path = f"/api/v1/orders/{uuid4()}"
-    request = {"sku": "NB-XP14", "quantity": 2, "unit_price": 8699}
+    request = {"sku": "NB-XP14", "quantity": 2, "unit_price": 8299}
     assert client.get(path).status_code == 404
     assert client.post(f"{path}/pay").status_code == 404
     assert client.put(path, json={**request, "unit_price": 1}).status_code == 409
 
     created = client.put(path, json=request).json()
     assert created["status"] == "pending_payment"
-    assert created["total"] == 17398
+    assert created["total"] == 16598
     assert client.put(path, json=request).json() == created
     assert client.put(path, json={**request, "quantity": 3}).status_code == 409
     assert client.get("/api/v1/products/NB-XP14").json()["stock"] == 26
@@ -128,7 +128,7 @@ def test_confirm_and_pay_order_are_retryable() -> None:
 
 
 def test_concurrent_orders_cannot_exceed_stock() -> None:
-    request = {"sku": "NB-FG15", "quantity": 8, "unit_price": 9999}
+    request = {"sku": "NB-FG15", "quantity": 8, "unit_price": 9699}
 
     def confirm(_: int) -> int:
         return client.put(f"/api/v1/orders/{uuid4()}", json=request).status_code
@@ -156,3 +156,30 @@ def test_recommendation_mock_history_and_strict_memory_filter() -> None:
     product = strict.json()[0]
     assert product["attributes"]["battery_life"] == 12
     assert product["attributes"]["usb_c_ports"] == 2
+
+
+@pytest.mark.parametrize(("max_price", "min_memory_gb", "ids"), [
+    (10000, 16, ["NB-B26", "NB-XP14", "NB-FG15", "NB-YA14", "NB-PD16"]),
+    (10000, 32, ["NB-B26", "NB-XP14", "NB-FG15", "NB-PD16"]),
+    (9000, 32, ["NB-XP14"]),
+    (9000, 64, []),
+])
+def test_current_laptop_catalog_recommendation_scenarios(max_price, min_memory_gb, ids) -> None:
+    response = client.get("/api/v1/products", params={
+        "category_id": "laptop", "catalog_scope": "current",
+        "max_price": max_price, "min_memory_gb": min_memory_gb,
+    })
+    assert response.status_code == 200
+    assert [product["sku"] for product in response.json()] == ids
+
+
+def test_search_combines_weight_keyword_and_tags() -> None:
+    response = client.get("/api/v1/products", params=[
+        ("max_weight_kg", "1.5"), ("keyword", "Pro 14"), ("tags", "轻便"), ("tags", "开发"),
+    ])
+    assert response.status_code == 200
+    [product] = response.json()
+    assert (product["sku"], product["brand"], product["attributes"]["weight"]) == (
+        "NB-XP14", "星河", 1.38,
+    )
+    assert product["features"] and product["use_cases"]

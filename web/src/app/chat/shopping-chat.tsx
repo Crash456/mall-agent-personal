@@ -22,12 +22,13 @@ import {
 } from "./chat-stream";
 import { OrderConfirmation } from "./order-confirmation";
 import {
+  getPreferredBudget,
   PurchaseSpecPanel,
   type PurchaseSpecSnapshot,
   type PurchaseTask,
   type PurchaseTaskDetail,
 } from "./purchase-spec";
-import { RecommendationPlanPanel, type RecommendationPlan } from "./recommendation-plan";
+import { RecommendationPlanPanel, RecommendationTracePanel, type RecommendationPlan } from "./recommendation-plan";
 import { ShoppingResults, type AgentHealth } from "./shopping-results";
 
 type ChatMessage = {
@@ -680,10 +681,21 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
           busy={busy}
           visible={pane === "results"}
           onPrompt={usePrompt}
-          preferredBudget={snapshot?.spec.budget.currency === "CNY"
-            ? snapshot.spec.budget.preferred_range?.value : undefined}
+          preferredBudget={getPreferredBudget(snapshot)}
+          recommendationTrace={plan && (
+            <RecommendationTracePanel
+              key={plan.plan_id}
+              plan={plan}
+              turnSpecs={Object.fromEntries(messages.flatMap(({ turn_id, purchase_spec }) =>
+                turn_id && purchase_spec ? [[turn_id, purchase_spec]] : []
+              ))}
+            />
+          )}
           recommendationPlan={plan && (
-            <RecommendationPlanPanel plan={plan} activeStep={streamedSteps.at(-1)} />
+            <RecommendationPlanPanel
+              plan={plan}
+              activeStep={streamedSteps.at(-1)}
+            />
           )}
           purchaseSpec={
             <>

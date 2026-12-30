@@ -21,7 +21,11 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
         "stock": 28,
         "category_id": "laptop",
         "condition": "全新",
-        "attributes": {"ram_size": 16},
+        "attributes": {"ram_size": 32},
+        "brand": "星河",
+        "tags": ["轻便", "开发"],
+        "features": ["便携机身"],
+        "use_cases": ["日常软件开发"],
     }
     cart = {
         "mock": True,
@@ -45,7 +49,9 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
             (
                 "GET",
                 "/api/v1/products",
-                {"max_price": "9000", "keyword": "星河", "category_id": "laptop"},
+                {"max_price": "9000", "keyword": "星河", "category_id": "laptop",
+                 "min_memory_gb": "32.0", "max_weight_kg": "1.5", "tags": "轻便",
+                 "catalog_scope": "current"},
                 None,
                 [product],
             ),
@@ -81,7 +87,9 @@ def test_mcp_tools_forward_to_mall_rest() -> None:
             ("get_cart", {}, cart),
             (
                 "search_products",
-                {"max_price": 9000, "keyword": "星河", "category_id": "laptop"},
+                {"max_price": 9000, "keyword": "星河", "category_id": "laptop",
+                 "min_memory_gb": 32, "max_weight_kg": 1.5, "tags": ["轻便"],
+                 "catalog_scope": "current"},
                 {"products": [product]},
             ),
             ("confirm_order", {"order_id": order_id, "request": order_request}, order),

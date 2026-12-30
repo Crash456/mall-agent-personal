@@ -33,6 +33,8 @@ class ToolCall(SpecModel):
     arguments: dict[str, Any]
     result: list[dict[str, Any]]
     error: str | None = None
+    tool_arguments_json: str | None = None
+    arguments_corrected: bool = False
 
 
 class PlanContext(SpecModel):
@@ -85,9 +87,20 @@ class PlanCheckpoint(SpecModel):
     direct_recommendation: DirectRecommendation | None = None
 
 
+class RankedProduct(SpecModel):
+    sku: str = Field(min_length=1, max_length=160)
+    reason: str = Field(min_length=1, max_length=600)
+    tradeoff: str = Field(min_length=1, max_length=400)
+
+
+class CandidateRanking(SpecModel):
+    items: list[RankedProduct]
+
+
 class RecommendationResult(SpecModel):
     sku: str | None
     explanation: str
+    items: list[RankedProduct] = Field(default_factory=list)
 
 
 class RecommendationPlan(SpecModel):

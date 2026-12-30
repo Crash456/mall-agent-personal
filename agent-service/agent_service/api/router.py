@@ -53,19 +53,19 @@ from agent_service.services.mall_client import (
     MallMCPUnavailable,
     mall_session,
 )
-from agent_service.services.spec_extractor import extract_spec
+from agent_service.services.spec_extractor import InvalidSpecExtraction, extract_spec
 from agent_service.tools.mall_tools import (
     SearchCheckpointRequired,
     ShoppingContext,
-    search_products,
 )
 from agent_service.workflows.recommendation import (
-    call_tool,
     compare_candidates,
+    finalize_recommendation,
     is_cancellation,
     parse_budget_update,
     prepare_recommendation,
     requests_recommendation,
+    search_candidates,
 )
 
 api_router = APIRouter()
@@ -375,10 +375,14 @@ def chat_errors() -> Iterator[None]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except MallCatalogUnavailable as exc:
         raise HTTPException(status_code=503, detail="暂时无法读取商城类目属性，请重试。") from exc
+    except InvalidSpecExtraction as exc:
+        raise HTTPException(status_code=502, detail="暂时无法整理采购需求，请重试。") from exc
     except (APIError, AgentsException) as exc:
         logger.warning("Shopping agent request failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail="导购服务暂时无法完成请求，请重试。") from exc
     except ValidationError as exc:
+        errors = sorted({error["type"] for error in exc.errors(include_input=False)})
+        logger.warning("Shopping agent validation failed: %s", errors)
         raise HTTPException(status_code=502, detail="导购返回的内容无效，请重试。") from exc
     except PurchaseTaskConflictError as exc:
         raise HTTPException(
@@ -478,10 +482,13 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
     if search is None:
         yield AgentStep(name="search_products")
         async with mall_session(settings, chat.request.mall_transport) as mall:
-            products = await call_tool(
-                search_products,
-                ShoppingContext(mall=mall, spec=snapshot.spec, plan=plan, snapshot=snapshot),
-            )
+            try:
+                products = await search_candidates(
+                    settings,
+                    ShoppingContext(mall=mall, spec=snapshot.spec, plan=plan, snapshot=snapshot),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=502, detail="商品搜索参数无效，请重试。") from exc
         search = PlanStep(
             turn_id=turn_id,
             action="search_products",
@@ -500,7 +507,7 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
                 turn_id=turn_id,
                 action="search_products",
                 target_field="candidates",
-                reason="当前 SPEC 已通过推荐检查，按已确认的硬性条件搜索商品",
+                reason="当前 SPEC 已通过推荐检查，执行模型生成并经校验的搜索参数",
             )
         )
         plan.steps.append(search)
@@ -510,7 +517,8 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
     if products:
         yield AgentStep(name="recommend")
     try:
-        result = await compare_candidates(settings, plan, products)
+        ranking = await compare_candidates(settings, plan, products)
+        result = finalize_recommendation(snapshot.spec, ranking, products)
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="推荐结果无效，请重试。") from exc
     plan.result = result
@@ -525,12 +533,8 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
         )
     )
     plan.status = "completed"
-    output = result.explanation
-    if result.sku is not None:
-        product = next(item for item in products if item["sku"] == result.sku)
-        output = f"推荐 **{product['name']}**。\n\n{output}"
     yield AgentReply(
-        output,
+        result.explanation,
         shopping_activity=[
             ShoppingActivity(
                 name="search_products",

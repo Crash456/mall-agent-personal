@@ -11,6 +11,9 @@ PRODUCTS = [
         stock=10,
         category_id="laptop",
         condition="全新",
+        brand=name.split()[0],
+        tags=["开发"],
+        use_cases=["日常软件开发"],
         attributes={"ram_size": ram, "battery_life": battery_life, "usb_c_ports": usb_c_ports},
     )
     for sku, name, ram, price, battery_life, usb_c_ports in (

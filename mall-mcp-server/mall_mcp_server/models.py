@@ -27,6 +27,10 @@ class Product(BaseModel):
     attributes: dict[str, str | int | float | bool] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
+    brand: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    features: list[str] = Field(default_factory=list)
+    use_cases: list[str] = Field(default_factory=list)
 
 
 class ProductSearchResult(BaseModel):

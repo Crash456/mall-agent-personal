@@ -17,8 +17,14 @@ def search_products(
     product_ids: list[str] | None = None,
     ram_gt: float | None = None,
     ram_gte: float | None = None,
+    min_memory_gb: float | None = None,
+    max_weight_kg: float | None = None,
+    tags: list[str] | None = None,
+    catalog_scope: str | None = None,
 ) -> list[Product]:
-    products = product_repository.list_all()
+    products = product_repository.list_all(include_history_examples=catalog_scope != "current")
+    if min_memory_gb is not None:
+        ram_gte = min_memory_gb if ram_gte is None else max(ram_gte, min_memory_gb)
     if category_id is not None:
         products = [product for product in products if product.category_id == category_id]
     if product_ids is not None:
@@ -34,6 +40,18 @@ def search_products(
         ]
     if max_price is not None:
         products = [product for product in products if product.price <= max_price]
+    if max_weight_kg is not None:
+        products = [
+            product for product in products
+            if type(weight := product.attributes.get("weight")) in (int, float)
+            and weight <= max_weight_kg
+        ]
+    if tags:
+        required_tags = {model_key(tag) for tag in tags}
+        products = [
+            product for product in products
+            if required_tags <= {model_key(tag) for tag in product.tags}
+        ]
     keyword = model_key(keyword)
     if keyword:
         products = [

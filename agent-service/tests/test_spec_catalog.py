@@ -2,6 +2,7 @@ import json
 from contextlib import asynccontextmanager
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 from pydantic import SecretStr
@@ -216,3 +217,64 @@ def test_resolves_category_then_saves_typed_attributes_before_shopping(monkeypat
     assert current["spec"]["purchase_task_id"] != previous["spec"]["purchase_task_id"]
     assert new_spec["condition"] is None
     assert new_spec["warranty"] is None
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_spec_extraction_retries_invalid_model_output(monkeypatch, tmp_path, recovers):
+    monkeypatch.setattr(
+        router,
+        "settings",
+        router.settings.model_copy(
+            update={
+                "deepseek_api_key": SecretStr("fixture"),
+                "database_path": tmp_path / "conversations.sqlite3",
+            }
+        ),
+    )
+    calls = []
+
+    def mall_http(request):
+        if request.url.path.endswith("/categories"):
+            calls.append("catalog")
+            return httpx.Response(200, json=CATALOG)
+        assert request.url.path.endswith("/laptop/attributes")
+        calls.append("attributes")
+        return httpx.Response(
+            200, json={"mock": True, "category_id": "laptop", "attributes": DEFINITIONS["laptop"]}
+        )
+
+    @asynccontextmanager
+    async def mall_session(_settings, transport):
+        assert transport == "rest"
+        async with httpx.AsyncClient(
+            base_url="http://mock-mall", transport=httpx.MockTransport(mall_http)
+        ) as rest:
+            yield MallClient(rest=rest)
+
+    async def model_json(_client, _config, _prompt, inputs, _max_tokens):
+        if "catalog" in inputs:
+            calls.append("classify")
+            return '{"action":"choose","intent":"recommend","category_id":"laptop"}'
+        calls.append("extract")
+        if calls.count("extract") == 2 and recovers:
+            return '{"budget":{"max_price":9000}}'
+        return '{"budget":{"max_price":"9000"}}'
+
+    monkeypatch.setattr(spec_extractor, "mall_session", mall_session)
+    monkeypatch.setattr(spec_extractor, "model_json", model_json)
+    response = client.post(
+        "/api/v1/chat/stream", json={"message": "推荐 9000 元以内的笔记本"}
+    )
+
+    assert calls == ["catalog", "classify", "attributes", "extract", "extract"]
+    conversations = router.conversation_repository().list_conversations()
+    if recovers:
+        assert response.status_code == 200
+        assert [item.id for item in conversations]
+        saved = router.conversation_repository().get_conversation(conversations[0].id)
+        assert saved.messages[0].purchase_spec.spec.budget.max_price.value == 9000
+        assert saved.recommendation_plans[0].status == "waiting_for_user"
+    else:
+        assert response.status_code == 502
+        assert response.json()["detail"] == "暂时无法整理采购需求，请重试。"
+        assert conversations == []

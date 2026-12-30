@@ -21,6 +21,8 @@ Money = Annotated[float, Field(ge=0, le=1_000_000_000_000, allow_inf_nan=False, 
 type SpecList[T] = Annotated[list[T], Field(max_length=12)]
 Origin = Literal["confirmed", "inferred", "derived"]
 Constraint = Literal["hard", "soft", "unknown"]
+RecommendationCount = Annotated[int, Field(gt=0, strict=True)]
+RecommendationFormat = Literal["paragraphs", "list", "table"]
 
 
 class FactInput[T](SpecModel):
@@ -147,6 +149,9 @@ class PurchaseSpecPatch(SpecModel):
     brands: BrandsPatch | None = None
     requirements: SpecList[FactInput[Requirement]] | None = None
     priorities: SpecList[FactInput[ShortText]] | None = None
+    recommendation_count: FactInput[RecommendationCount] | None = None
+    recommendation_format: FactInput[RecommendationFormat] | None = None
+    output_instructions: FactInput[ShortText] | None = None
     quantity: FactInput[Annotated[int, Field(gt=0, strict=True)]] | None = None
     delivery: FactInput[ShortText] | None = None
     condition: FactInput[ShortText] | None = None
@@ -165,6 +170,9 @@ class PurchaseSpec(SpecModel):
     brands: Brands = Field(default_factory=Brands)
     requirements: list[Fact[Requirement]] = Field(default_factory=list)
     priorities: list[Fact[ShortText]] = Field(default_factory=list)
+    recommendation_count: Fact[RecommendationCount] | None = None
+    recommendation_format: Fact[RecommendationFormat] | None = None
+    output_instructions: Fact[ShortText] | None = None
     quantity: Fact[int] | None = None
     delivery: Fact[ShortText] | None = None
     condition: Fact[ShortText] | None = None
@@ -181,6 +189,12 @@ class PurchaseSpec(SpecModel):
             item for item in self.requirements
             if item.constraint == "hard"
             and item.value.attribute.casefold() in MODEL_REQUIREMENT_NAMES
+        ]
+
+    def required_tags(self) -> list[Fact[Requirement]]:
+        return [
+            item for item in self.requirements
+            if item.constraint == "hard" and item.value.attribute == "product_tag"
         ]
 
 
