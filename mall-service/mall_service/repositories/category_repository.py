@@ -42,6 +42,9 @@ _ATTRIBUTES = {
     ],
     "laptop": [
         _COLOR,
+        CategoryAttribute(
+            key="appearance_style", label="外观风格", type="text", aliases=["外观", "风格", "机身风格"]
+        ),
         _STORAGE,
         _RAM,
         _SCREEN,

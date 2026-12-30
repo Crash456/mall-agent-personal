@@ -242,23 +242,32 @@ def test_search_rejects_missing_failed_and_stale_checkpoints_before_http() -> No
     asyncio.run(run())
 
 
-def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkeypatch) -> None:
+@pytest.mark.parametrize("screen_constraint", ["hard", "soft"])
+def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(
+    monkeypatch, screen_constraint,
+) -> None:
     spec = apply_requirements(
         PurchaseSpec(),
         PurchaseSpecPatch.model_validate({
             "category": {"value": "笔记本电脑", "constraint": "hard"},
             "category_schema": {"mock": True, "category_id": "laptop", "attributes": [
                 {"key": key, "label": label, "type": "number", "unit": unit, "aliases": []}
-                for key, label, unit in (("ram_size", "内存", "GB"), ("weight", "重量", "kg"))
+                for key, label, unit in (
+                    ("ram_size", "内存", "GB"), ("weight", "重量", "kg"),
+                    ("screen_size", "屏幕尺寸", "英寸"),
+                )
             ]},
             "budget": {"max_price": 10000},
             "use_cases": [{"value": {"scenario": "写代码"}}],
             "attributes": {
                 "ram_size": {"value": {"operator": "gte", "value": 16}, "constraint": "hard"},
                 "weight": {"value": {"operator": "lte", "value": 1.5}, "constraint": "soft"},
+                "screen_size": {
+                    "value": {"operator": "gte", "value": 16}, "constraint": screen_constraint,
+                },
             },
         }),
-        "买一台一万元以内写代码的笔记本，至少 16GB，最好不超过 1.5kg",
+        "买一台一万元以内写代码的笔记本，至少 16GB，最好不超过 1.5kg，要关注屏幕尺寸",
         "session:0",
     )
     snapshot = PurchaseSpecSnapshot(purchase_task_id="task", version=2, spec=spec)
@@ -270,13 +279,17 @@ def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkey
             unmet_requirements=[], passed=True,
         )],
     )
-    raw_arguments = '{"max_price": 12000, "max_weight_kg": 1.5, "tags": ["游戏"]}'
+    raw_arguments = json.dumps({
+        "max_price": 12000, "max_weight_kg": 1.5, "min_screen_inches": 17, "tags": ["游戏"],
+    })
     calls = []
     raw_products = [
         {"sku": sku, "name": sku, "stock": 1, "price": price, "category_id": "laptop",
          "attributes": attributes}
         for sku, price, attributes in (
-            ("valid", 9500, {"ram_size": 32, "weight": 2}),
+            ("valid", 9500, {"ram_size": 32, "weight": 2, "screen_size": 16}),
+            ("small-screen", 8000, {"ram_size": 32, "screen_size": 14}),
+            ("missing-screen", 8000, {"ram_size": 32}),
             ("over-budget", 12000, {"ram_size": 32}),
             ("missing-memory", 7000, {}),
             ("low-memory", 7000, {"ram_size": 8}),
@@ -287,7 +300,8 @@ def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkey
         body = json.loads(request.content)
         assert body["tool_choice"] == "required"
         assert body["tools"][0]["function"]["name"] == "search_products"
-        assert "min_memory_gb" in body["tools"][0]["function"]["parameters"]["properties"]
+        tool_schema = body["tools"][0]["function"]["parameters"]["properties"]
+        assert {"min_memory_gb", "min_screen_inches"} <= tool_schema.keys()
         assert json.loads(body["messages"][-1]["content"]) == spec.model_dump(mode="json")
         calls.append("model")
         return httpx.Response(200, json={
@@ -302,10 +316,13 @@ def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkey
 
     def mall(request: httpx.Request) -> httpx.Response:
         assert calls == ["model"]
-        assert dict(request.url.params) == {
+        expected = {
             "category_id": "laptop", "catalog_scope": "current", "keyword": "",
             "max_price": "10000", "min_memory_gb": "16",
         }
+        if screen_constraint == "hard":
+            expected["min_screen_inches"] = "16"
+        assert dict(request.url.params) == expected
         calls.append("mall")
         return httpx.Response(200, json=raw_products)
 
@@ -324,12 +341,16 @@ def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(monkey
                 get_settings(),
                 ShoppingContext(mall=MallClient(rest=client), plan=plan, snapshot=snapshot, spec=spec),
             )
-        assert products == raw_products[:1]
+        expected_products = raw_products[:1] if screen_constraint == "hard" else raw_products[:3]
+        assert products == expected_products
         [record] = plan.context.tool_calls
         assert record.tool_arguments_json == raw_arguments
         assert record.arguments_corrected
         assert record.arguments["min_memory_gb"] == 16
         assert record.arguments["max_price"] == 10000
+        assert record.arguments.get("min_screen_inches") == (
+            16 if screen_constraint == "hard" else None
+        )
         assert not ({"max_weight_kg", "tags"} & record.arguments.keys())
         assert record.result == raw_products
 

@@ -15,6 +15,7 @@ _PRODUCTS = [
         use_cases=["软件开发", "偶尔游戏"],
         attributes={
             "color": "银色",
+            "appearance_style": "简洁现代",
             "memory_size": 1024,
             "ram_size": 32,
             "screen_size": 16,
@@ -38,6 +39,7 @@ _PRODUCTS = [
         use_cases=["移动办公", "日常软件开发"],
         attributes={
             "color": "深空灰",
+            "appearance_style": "商务简约",
             "memory_size": 512,
             "ram_size": 32,
             "screen_size": 14,
@@ -61,6 +63,7 @@ _PRODUCTS = [
         use_cases=["游戏", "软件开发"],
         attributes={
             "color": "黑色",
+            "appearance_style": "运动风",
             "memory_size": 1024,
             "ram_size": 32,
             "screen_size": 15.6,
@@ -84,6 +87,7 @@ _PRODUCTS = [
         use_cases=["出差", "移动办公", "轻量开发"],
         attributes={
             "color": "银色", "memory_size": 512, "ram_size": 16, "screen_size": 14,
+            "appearance_style": "简洁现代",
             "weight": 1.20, "processor": "Core Ultra 5", "graphics": "集成显卡",
             "battery_life": 13, "usb_c_ports": 2,
         },
@@ -101,6 +105,7 @@ _PRODUCTS = [
         use_cases=["多容器开发", "本地虚拟机"],
         attributes={
             "color": "深灰色", "memory_size": 1024, "ram_size": 64, "screen_size": 16,
+            "appearance_style": "商务简约",
             "weight": 2.10, "processor": "Ryzen 9", "graphics": "集成显卡",
             "battery_life": 9, "usb_c_ports": 2,
         },
@@ -118,6 +123,7 @@ _PRODUCTS = [
         use_cases=["多容器开发", "游戏"],
         attributes={
             "color": "黑色", "memory_size": 2048, "ram_size": 64, "screen_size": 16,
+            "appearance_style": "商务简约",
             "weight": 1.85, "processor": "Core Ultra 9", "graphics": "RTX 5070",
             "battery_life": 9, "usb_c_ports": 2,
         },

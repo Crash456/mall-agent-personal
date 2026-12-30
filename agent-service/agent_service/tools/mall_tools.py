@@ -142,6 +142,8 @@ def search_parameters_for_spec(spec: PurchaseSpec) -> dict[str, QueryValue]:
         parameters["ram_gt" if ram.operator == "gt" else "min_memory_gb"] = ram.value
     if (weight := hard_numeric_condition(spec, "weight")) and weight.operator in ("lte", "eq"):
         parameters["max_weight_kg"] = weight.value
+    if (screen := hard_numeric_condition(spec, "screen_size")) and screen.operator in ("gte", "eq"):
+        parameters["min_screen_inches"] = screen.value
     if models := spec.required_models():
         parameters["keyword"] = str(models[0].value.value)
     if tags := spec.required_tags():
@@ -211,6 +213,7 @@ async def search_products(
     tags: list[SearchText] | None = None,
     category_id: SearchText | None = None,
     product_ids: list[SearchText] | None = None,
+    min_screen_inches: SearchNumber | None = None,
 ) -> str:
     """根据已确认的 SPEC 组装模拟商城搜索参数。
 
@@ -223,6 +226,7 @@ async def search_products(
         tags: 用户明确要求的商品标签，商品须包含全部标签。
         category_id: SPEC 中已有的商城类目 ID。
         product_ids: SPEC 已确认的候选 SKU 范围。
+        min_screen_inches: 屏幕尺寸下限（英寸），包含该尺寸。
     """
     shopping = context.context
     plan = shopping.plan

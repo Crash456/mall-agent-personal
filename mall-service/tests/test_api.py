@@ -77,12 +77,20 @@ def test_category_attributes_are_typed_and_match_mock_products() -> None:
     assert laptop_attributes["weight"]["unit"] == "kg"
     assert laptop_attributes["battery_life"]["unit"] == "小时"
     assert laptop_attributes["usb_c_ports"]["unit"] == "个"
+    assert "appearance_style" not in phone_attributes
+    assert laptop_attributes["appearance_style"]["type"] == "text"
     assert client.get("/api/v1/categories/unknown/attributes").status_code == 404
 
     products = client.get("/api/v1/products", params={"category_id": "phone"}).json()
     assert all(product["category_id"] == "phone" for product in products)
     assert products[0]["attributes"]["color"] == "土豪金"
     assert all(set(product["attributes"]) <= phone_attributes.keys() for product in products)
+    laptops = client.get("/api/v1/products", params={
+        "category_id": "laptop", "catalog_scope": "current",
+    }).json()
+    assert {product["attributes"]["appearance_style"] for product in laptops} == {
+        "商务简约", "运动风", "简洁现代",
+    }
 
 
 def test_search_products_by_sku_and_name() -> None:
@@ -183,3 +191,16 @@ def test_search_combines_weight_keyword_and_tags() -> None:
         "NB-XP14", "星河", 1.38,
     )
     assert product["features"] and product["use_cases"]
+
+
+@pytest.mark.parametrize(("minimum", "ids"), [
+    (15.6, ["NB-B26", "NB-FG15", "NB-PD16"]),
+    (16, ["NB-B26", "NB-PD16"]),
+    (17, []),
+])
+def test_laptop_screen_minimum_filters_inclusive_within_budget(minimum, ids) -> None:
+    response = client.get("/api/v1/products", params={
+        "category_id": "laptop", "max_price": 10000, "min_screen_inches": minimum,
+    })
+    assert response.status_code == 200
+    assert [product["sku"] for product in response.json()] == ids

@@ -78,8 +78,9 @@ def create_app(
         max_weight_kg: float | None = None,
         tags: list[str] | None = None,
         catalog_scope: str | None = None,
+        min_screen_inches: float | None = None,
     ) -> ProductSearchResult:
-        """搜索模拟商品，可按价格、内存、重量、名称、SKU 及商品标签过滤。"""
+        """搜索模拟商品，可按价格、内存、重量、屏幕尺寸、名称、SKU 及商品标签过滤。"""
         params = {
             key: value for key, value in {
                 "keyword": keyword,
@@ -92,6 +93,7 @@ def create_app(
                 "max_weight_kg": max_weight_kg,
                 "tags": tags,
                 "catalog_scope": catalog_scope,
+                "min_screen_inches": min_screen_inches,
             }.items() if value is not None
         }
         products = await call_mall("GET", "/api/v1/products", params=params)

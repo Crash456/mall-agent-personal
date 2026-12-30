@@ -41,13 +41,14 @@ def list_products(
     ram_gte: Annotated[float | None, Query(ge=0)] = None,
     min_memory_gb: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
     max_weight_kg: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+    min_screen_inches: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
     tags: Annotated[list[str] | None, Query()] = None,
     catalog_scope: Literal["current"] | None = None,
 ) -> list[Product]:
     return catalog.search_products(
         max_price, keyword, category_id, product_ids=product_ids, ram_gt=ram_gt, ram_gte=ram_gte,
         min_memory_gb=min_memory_gb, max_weight_kg=max_weight_kg, tags=tags,
-        catalog_scope=catalog_scope,
+        catalog_scope=catalog_scope, min_screen_inches=min_screen_inches,
     )
 
 

@@ -16,6 +16,7 @@ type PlanProduct = {
   name: string;
   price?: number;
   stock?: number;
+  brand?: string;
   attributes?: Record<string, unknown>;
 };
 type RankedProduct = { sku: string; reason: string; tradeoff: string };
@@ -105,6 +106,9 @@ const fieldLabels: Record<string, string> = {
   use_cases: "使用场景",
   shopping_preference: "选购取舍",
   weight: "重量",
+  screen_size: "屏幕尺寸",
+  battery_life: "标称续航",
+  appearance_style: "外观风格",
   quantity: "采购数量",
   product_model: "商品型号",
   product_tag: "商品标签",
@@ -375,8 +379,12 @@ function SearchRecord({ call, result, spec }: {
                     </div>
                     <p className="mt-0.5 break-words text-[11px] text-[var(--muted-foreground)]">
                       {product.sku}
+                      {product.brand && ` · ${product.brand}`}
                       {typeof product.attributes?.ram_size === "number" && ` · ${product.attributes.ram_size} GB`}
                       {typeof product.attributes?.weight === "number" && ` · ${product.attributes.weight} kg`}
+                      {typeof product.attributes?.screen_size === "number" && ` · ${product.attributes.screen_size} 英寸`}
+                      {typeof product.attributes?.battery_life === "number" && ` · 标称 ${product.attributes.battery_life} 小时`}
+                      {typeof product.attributes?.appearance_style === "string" && ` · ${product.attributes.appearance_style}`}
                     </p>
                     {within !== undefined && (
                       <p className={cn("text-[11px]", within ? "text-[var(--success)]" : "text-[var(--muted-foreground)]")}>

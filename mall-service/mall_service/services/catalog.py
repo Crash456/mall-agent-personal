@@ -21,6 +21,7 @@ def search_products(
     max_weight_kg: float | None = None,
     tags: list[str] | None = None,
     catalog_scope: str | None = None,
+    min_screen_inches: float | None = None,
 ) -> list[Product]:
     products = product_repository.list_all(include_history_examples=catalog_scope != "current")
     if min_memory_gb is not None:
@@ -45,6 +46,12 @@ def search_products(
             product for product in products
             if type(weight := product.attributes.get("weight")) in (int, float)
             and weight <= max_weight_kg
+        ]
+    if min_screen_inches is not None:
+        products = [
+            product for product in products
+            if type(screen := product.attributes.get("screen_size")) in (int, float)
+            and screen >= min_screen_inches
         ]
     if tags:
         required_tags = {model_key(tag) for tag in tags}
