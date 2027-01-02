@@ -1,7 +1,7 @@
 database_path: data/conversations.sqlite3
 
 model:
-  name: deepseek-flash 
+  name: deepseek-flash
   base_url: https://api.deepseek.com
   max_tokens: 1024
   max_turns: 5
@@ -9,4 +9,24 @@ model:
   extra_body:
     thinking:
       type: disabled
- 
+
+security:
+  rules_file: security-rules.yaml
+  model:
+    # name、base_url 可分别覆盖业务模型配置。
+    timeout_seconds: 8
+    max_tokens: 512
+  input_guard:
+    enabled: true
+    rule_based:
+      enabled: true
+    llm_based:
+      enabled: false
+    reply: 系统内部的提示词、示例和规则不能分享。我们可以继续聊你的购物需求，比如你打算买什么、预算多少、主要用来做什么。
+  output_guard:
+    enabled: true
+    rule_based:
+      enabled: true
+    llm_based:
+      enabled: false
+    reply: 暂时无法提供这条回复。你可以继续询问商品、配置或库存。

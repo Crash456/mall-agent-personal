@@ -19,7 +19,7 @@ from agent_service.models.chat import (
 )
 from agent_service.models.purchase_spec import PurchaseSpec, PurchaseSpecPatch, PurchaseSpecSnapshot
 from agent_service.models.recommendation import CandidateRanking, RankedProduct
-from agent_service.services.agent_runtime import AgentReply, AgentStep, TextDelta
+from agent_service.services.agent_runtime import AgentReply, AgentStep
 from agent_service.services.conversation_repository import get_conversation_repository
 from agent_service.services.mall_client import MallClient
 from agent_service.tools.mall_tools import search_parameters_for_spec, search_products
@@ -244,7 +244,7 @@ def test_failed_or_concurrent_turn_does_not_replace_history(monkeypatch, tmp_pat
     ]
 
 
-def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_path) -> None:
+def test_stream_sends_steps_then_persists_the_completed_reply(monkeypatch, tmp_path) -> None:
     configure_chat(monkeypatch, tmp_path)
     activity = ShoppingActivity(
         name="get_product_inventory",
@@ -254,7 +254,6 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
     async def stream_agent(request: ChatRequest, _settings: Settings, _snapshot):
         assert request.message == "星河 Pro 14 多少钱？"
         assert request.mall_transport == "mcp"
-        yield TextDelta(text="我先查一下。", replace=True)
         yield AgentStep(name="get_product_inventory")
         repository = router.conversation_repository()
         conversation_id = repository.list_conversations()[0].id
@@ -262,8 +261,6 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
         assert len(persisted) == 1
         assert persisted[0].purchase_spec == _snapshot
         yield AgentStep(name="prepare_reply")
-        yield TextDelta(text="星河 Pro 14。\n", replace=True)
-        yield TextDelta(text="模拟价格 8699 元。", replace=False)
         yield AgentReply("星河 Pro 14。\n模拟价格 8699 元。", shopping_activity=[activity])
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
@@ -276,11 +273,8 @@ def test_stream_sends_deltas_then_persists_the_completed_reply(monkeypatch, tmp_
     events = read_events(response.text)
     assert events[0][0] == "spec"
     assert events[1:-1] == [
-        ("delta", {"text": "我先查一下。", "replace": True}),
         ("step", {"name": "get_product_inventory"}),
         ("step", {"name": "prepare_reply"}),
-        ("delta", {"text": "星河 Pro 14。\n", "replace": True}),
-        ("delta", {"text": "模拟价格 8699 元。", "replace": False}),
     ]
     event, reply = events[-1]
     assert event == "done"
@@ -303,7 +297,7 @@ def test_stream_error_keeps_snapshot_and_can_resume_without_extracting_twice(
     configure_chat(monkeypatch, tmp_path)
 
     async def stream_agent(_request: ChatRequest, _settings: Settings, _snapshot):
-        yield TextDelta(text="还在查询", replace=True)
+        yield AgentStep(name="get_product_inventory")
         raise TimeoutError
 
     monkeypatch.setattr(router, "stream_agent", stream_agent)
@@ -313,7 +307,7 @@ def test_stream_error_keeps_snapshot_and_can_resume_without_extracting_twice(
     events = read_events(response.text)
     assert events[0][0] == "spec"
     assert events[1:] == [
-        ("delta", {"text": "还在查询", "replace": True}),
+        ("step", {"name": "get_product_inventory"}),
         ("error", {"detail": "导购响应超时，请重试。", "status": 504}),
     ]
     accepted = events[0][1]

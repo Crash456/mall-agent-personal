@@ -2,8 +2,10 @@ from fastapi import FastAPI
 
 from agent_service.api.router import api_router
 from agent_service.core.config import get_settings
+from agent_service.services.security import validate_guard_replies
 
 settings = get_settings()
+validate_guard_replies(settings)
 
 app = FastAPI(
     title="Mall Agent Service",

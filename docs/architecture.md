@@ -38,7 +38,7 @@ Browser
 - 使用 OpenAI Agents SDK 定义 Agent、指令和工具。
 - `GET /api/v1/health` 返回进程、SDK、模型和 Key 配置状态。
 - `POST /api/v1/chat` 执行一次 Agent Run，成功后保存本轮消息。
-- `POST /api/v1/chat/stream` 流式执行同一流程，Next.js 将 SSE 正文逐段转发给 `/chat`。
+- `POST /api/v1/chat/stream` 通过 SSE 发送业务进度。Next.js 将事件转发给 `/chat`，完整回复通过输出审查后随 `done` 发送。
 - `GET /api/v1/conversations` 和 `GET /api/v1/conversations/{conversation_id}` 查询 SQLite 中的对话。
 - 导购默认直连商城 REST。聊天页可为当轮开启本地 MCP Demo，商品与库存查询经独立 MCP Server 转发。
 - 没有 API Key 时进程仍可启动，便于本地骨架与网络链路自检。

@@ -36,7 +36,7 @@ export type ShoppingActivity = {
 
 type ChatResponse = {
   output: string;
-  conversation_id: string;
+  conversation_id: string | null;
   steps: ChatStep[];
   order_preview?: OrderPreview;
   shopping_activity?: ShoppingActivity[];
@@ -51,7 +51,6 @@ type SavedSpec = {
 export async function streamChat(
   request: ChatRequest,
   callbacks: {
-    onDelta: (text: string, replace: boolean) => void;
     onStep: (step: ChatStep) => void;
     onSpec: (saved: SavedSpec) => void;
     onPlan: (plan: RecommendationPlan) => void;
@@ -102,11 +101,6 @@ export async function streamChat(
           case "plan":
             if (payload.plan) callbacks.onPlan(payload.plan);
             break;
-          case "delta":
-            if (typeof payload.text === "string") {
-              callbacks.onDelta(payload.text, payload.replace === true);
-            }
-            break;
           case "step":
             if (
               typeof payload.name === "string" &&
@@ -128,6 +122,11 @@ export async function streamChat(
               shopping_activity: payload.shopping_activity,
               steps,
             };
+          case "notice":
+            if (typeof payload.output !== "string") {
+              throw new Error("导购没有返回有效内容，请重试。");
+            }
+            return { output: payload.output, conversation_id: null, steps };
           case "error":
             throw new Error(typeof payload.detail === "string" ? payload.detail : "导购回复中断，请重试。");
         }

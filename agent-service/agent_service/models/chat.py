@@ -60,12 +60,14 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     output: str
-    conversation_id: str
+    conversation_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     order_preview: OrderPreview | None = Field(default=None, exclude_if=lambda value: value is None)
     shopping_activity: list[ShoppingActivity] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )
-    purchase_spec: PurchaseSpecSnapshot
+    purchase_spec: PurchaseSpecSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ConversationSummary(BaseModel):

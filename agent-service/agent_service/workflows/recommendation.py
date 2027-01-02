@@ -10,6 +10,7 @@ from agents import Agent, FunctionTool, ModelSettings, OpenAIChatCompletionsMode
 from agents.tool_context import ToolContext
 
 from agent_service.core.config import SERVICE_DIR, Settings
+from agent_service.core.prompts import business_prompt
 from agent_service.models.chat import MallTransport
 from agent_service.models.purchase_spec import (
     MODEL_REQUIREMENT_NAMES,
@@ -556,7 +557,7 @@ async def search_candidates(settings: Settings, shopping: ShoppingContext) -> li
     async with model_client(settings) as client, asyncio.timeout(config.timeout_seconds):
         agent = Agent(
             name="SPEC 商品搜索",
-            instructions=SEARCH_PROMPT.read_text(encoding="utf-8"),
+            instructions=business_prompt(SEARCH_PROMPT),
             model=OpenAIChatCompletionsModel(model=config.name, openai_client=client),
             model_settings=ModelSettings(
                 tool_choice="required",
@@ -568,7 +569,7 @@ async def search_candidates(settings: Settings, shopping: ShoppingContext) -> li
         )
         result = await Runner.run(
             agent,
-            input=shopping.spec.model_dump_json(),
+            input=json.dumps(shopping.spec.model_input(), ensure_ascii=False),
             context=shopping,
             max_turns=config.max_turns,
             run_config=RunConfig(tracing_disabled=True),
@@ -789,7 +790,7 @@ async def compare_candidates(
         None,
     )
     inputs: dict[str, object] = {
-        "spec": spec.model_dump(mode="json"),
+        "spec": spec.model_input(),
         "candidates": search_call.result if search_call else candidates,
         "eligible_skus": [item["sku"] for item in candidates],
         "max_recommendations": count,
@@ -812,7 +813,7 @@ async def compare_candidates(
             await model_json(
                 client,
                 config,
-                RECOMMENDATION_PROMPT.read_text(encoding="utf-8"),
+                business_prompt(RECOMMENDATION_PROMPT),
                 inputs,
                 max(config.max_tokens, min(len(candidates), count) * 350),
             )

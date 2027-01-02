@@ -39,6 +39,7 @@ type ChatMessage = {
   shopping_activity?: ShoppingActivity[];
   purchase_spec?: PurchaseSpecSnapshot;
   turn_id?: string;
+  transient?: boolean;
 };
 
 type ConversationSummary = {
@@ -115,7 +116,6 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const [taskDetail, setTaskDetail] = useState<PurchaseTaskDetail>();
   const [tasksError, setTasksError] = useState("");
   const [taskDetailError, setTaskDetailError] = useState("");
-  const [streamedReply, setStreamedReply] = useState("");
   const [streamedSteps, setStreamedSteps] = useState<ChatStep[]>([]);
   const [error, setError] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -135,7 +135,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     if (transcript.current) {
       transcript.current.scrollTop = transcript.current.scrollHeight;
     }
-  }, [messages, pending, streamedReply, streamedSteps, pane]);
+  }, [messages, pending, streamedSteps, pane]);
 
   useEffect(() => () => activeStream.current?.abort(), []);
 
@@ -259,7 +259,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     if (!message || busy || activeStream.current) return;
 
     const selection = restore?.taskId ?? taskSelection;
-    const tail = messages.at(-1);
+    const tail = messages.findLast((entry) => !entry.transient);
     const retry = lastAttempt.current;
     const sameAttempt = retry?.message === message && retry.taskId === selection && !restore;
     const resume = !restore && selection === undefined && tail?.role === "user" && tail.content === message
@@ -283,14 +283,15 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
           message,
           conversation_id: conversationId,
           user_id: conversationId ? undefined : userId,
-          expected_message_count: conversationId ? messages.length : undefined,
+          expected_message_count: conversationId
+            ? messages.filter((entry) => !entry.transient).length
+            : undefined,
           mall_transport: mallTransport,
           purchase_task_id: attempt.taskId,
           restore_version: attempt.restoreVersion,
           turn_id: attempt.id,
         },
         {
-          onDelta: (text, replace) => setStreamedReply((previous) => replace ? text : previous + text),
           onStep: (step) => setStreamedSteps((previous) => [...previous, step]),
           onPlan: (item) => setPlans((previous) => [
             item, ...previous.filter((plan) => plan.plan_id !== item.plan_id),
@@ -315,9 +316,17 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         controller.signal,
       );
 
+      lastAttempt.current = null;
+      if (payload.conversation_id === null) {
+        setMessages((previous) => [
+          ...previous,
+          { role: "user", content: message, transient: true },
+          { role: "assistant", content: payload.output, transient: true },
+        ]);
+        return;
+      }
       setConversationId(payload.conversation_id);
       setHistoryRevision((revision) => revision + 1);
-      lastAttempt.current = null;
       setMessages((previous) => previous.at(-1)?.turn_id === attempt.id
         ? [...previous, {
           role: "assistant",
@@ -336,7 +345,6 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
       activeStream.current = null;
       setPending("");
       setPendingAccepted(false);
-      setStreamedReply("");
       setStreamedSteps([]);
     }
   }
@@ -345,8 +353,8 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
     ? [
         ...messages,
         ...(!pendingAccepted ? [{ role: "user" as const, content: pending }] : []),
-        ...(streamedReply || streamedSteps.length
-          ? [{ role: "assistant" as const, content: streamedReply, steps: streamedSteps }]
+        ...(streamedSteps.length
+          ? [{ role: "assistant" as const, content: "", steps: streamedSteps }]
           : []),
       ]
     : messages;
@@ -603,10 +611,10 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
                 </div>
               ))}
             </div>
-            {pending && !streamedReply && streamedSteps.length === 0 && (
+            {pending && streamedSteps.length === 0 && (
               <p role="status" className="mx-auto flex w-full max-w-5xl items-center gap-2 px-4 py-4 text-xs text-[var(--muted-foreground)] sm:px-8">
                 <LoaderCircle className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
-                {pendingAccepted ? "购物助理正在回复…" : "正在提取并保存采购需求…"}
+                {pendingAccepted ? "购物助理正在回复…" : "正在处理请求…"}
               </p>
             )}
             {visibleMessages.length > 0 && !pending && <div className="shrink-0 pb-5" />}

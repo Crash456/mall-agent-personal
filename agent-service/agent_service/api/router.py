@@ -31,11 +31,15 @@ from agent_service.models.purchase_spec import (
     PurchaseTaskSummary,
     unchanged_patch_fields,
 )
-from agent_service.models.recommendation import PlanChoice, PlanStep, RecommendationPlan
+from agent_service.models.recommendation import (
+    PlanChoice,
+    PlanStep,
+    PreparedRecommendation,
+    RecommendationPlan,
+)
 from agent_service.services.agent_runtime import (
     AgentReply,
     AgentStep,
-    TextDelta,
     run_agent,
     stream_agent,
 )
@@ -53,6 +57,7 @@ from agent_service.services.mall_client import (
     MallMCPUnavailable,
     mall_session,
 )
+from agent_service.services.security import ChatGuard
 from agent_service.services.spec_extractor import InvalidSpecExtraction, extract_spec
 from agent_service.tools.mall_tools import (
     SearchCheckpointRequired,
@@ -103,7 +108,11 @@ def list_conversations() -> list[ConversationSummary]:
     return conversation_repository().list_conversations()
 
 
-@api_router.get("/conversations/{conversation_id}", tags=["agent"])
+@api_router.get(
+    "/conversations/{conversation_id}",
+    response_model_exclude={"recommendation_plans": {"__all__": {"follow_up"}}},
+    tags=["agent"],
+)
 def get_conversation(conversation_id: str) -> ConversationDetail:
     return require_conversation(conversation_repository(), conversation_id)
 
@@ -136,17 +145,42 @@ class PreparedChat:
     repository: ConversationRepository
     turn: SavedTurn
     request: ChatRequest
+    guard: ChatGuard
     replay: ChatMessage | None = None
     plan: RecommendationPlan | None = None
+    reviewed_question: str | None = None
 
 
-async def prepare_chat(request: ChatRequest) -> PreparedChat:
-    if not settings.deepseek_api_key.get_secret_value().strip():
-        raise HTTPException(
-            status_code=503,
-            detail="导购模型尚未配置，请在 Agent 服务中设置 DEEPSEEK_API_KEY。",
-        )
+async def review_plan_question(
+    guard: ChatGuard, recommendation: PreparedRecommendation
+) -> str | None:
+    question = next((check for check in recommendation.checks if check.question), None)
+    if question is None:
+        return None
+    assert question.question is not None
+    plan = recommendation.plan
+    choice = next(
+        (item for item in reversed(plan.choices)
+         if item.turn_id == plan.context.turn_id and item.action == "ask_user"
+         and item.target_field == question.field),
+        None,
+    )
+    text = f"{question.question}\n{choice.reason}" if choice else question.question
+    if safe := await guard.check("output", text):
+        # The question is duplicated as a checkpoint field and a waiting Plan step.
+        question.question = safe
+        for step in plan.steps:
+            if (
+                step.action == "ask_user" and step.status == "waiting"
+                and step.target_field == question.field
+            ):
+                step.result = {"question": safe}
+        if choice:
+            choice.reason = "等待用户补充采购需求"
+    return question.question
 
+
+async def prepare_chat(request: ChatRequest) -> PreparedChat | ChatResponse:
     repository = await run_in_threadpool(conversation_repository)
     saved_turn = (
         await run_in_threadpool(repository.find_turn, request.turn_id) if request.turn_id else None
@@ -167,6 +201,20 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
             raise ConversationConflictError(conversation_id)
         user_id = saved.user_id
 
+    new_id = uuid4().hex if conversation_id is None else None
+    session_id = conversation_id or new_id
+    assert session_id is not None
+    guard = ChatGuard(settings, uuid4(), session_id)
+    prior_messages = history[:saved_turn.position] if saved_turn else history
+    if reply := await guard.check("input", request.message, prior_messages):
+        return ChatResponse(output=reply)
+
+    if not settings.deepseek_api_key.get_secret_value().strip():
+        raise HTTPException(
+            status_code=503,
+            detail="导购模型尚未配置，请在 Agent 服务中设置 DEEPSEEK_API_KEY。",
+        )
+
     if saved_turn:
         next_message = next(iter(history[saved_turn.position + 1 :]), None)
         if next_message and next_message.role != "assistant":
@@ -182,7 +230,7 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
             ),
             None,
         )
-        return PreparedChat(repository, saved_turn, context, next_message, plan)
+        return PreparedChat(repository, saved_turn, context, guard, next_message, plan)
 
     if (
         conversation_id
@@ -248,11 +296,9 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
         extracted = await extract_spec(previous.spec, request.message, history, settings)
 
     turn_id = request.turn_id or uuid4()
-    new_id = uuid4().hex if conversation_id is None else None
-    session_id = conversation_id or new_id
-    assert session_id is not None
     recommendation = None
     closed_plan = None
+    reviewed_question = None
     direct = checkpoint.direct_recommendation if retrying_lookup and checkpoint else None
     # Once in a plan, follow-up requirements and restored versions use the same gated path.
     if isinstance(extracted, PurchaseSpecPatch):
@@ -320,6 +366,7 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
             request.mall_transport,
             direct=direct,
         )
+        reviewed_question = await review_plan_question(guard, recommendation)
         extracted = recommendation.spec
 
     try:
@@ -357,7 +404,8 @@ async def prepare_chat(request: ChatRequest) -> PreparedChat:
         )
     context = request.model_copy(update={"history": history[-HISTORY_LIMIT:]})
     return PreparedChat(
-        repository, turn, context, plan=recommendation.plan if recommendation else closed_plan
+        repository, turn, context, guard, plan=recommendation.plan if recommendation else closed_plan,
+        reviewed_question=reviewed_question,
     )
 
 
@@ -402,45 +450,65 @@ def chat_response(turn: SavedTurn, reply: ChatMessage) -> ChatResponse:
     )
 
 
-async def save_reply(chat: PreparedChat, result: AgentReply) -> ChatResponse:
+async def save_reply(chat: PreparedChat, result: AgentReply) -> tuple[ChatResponse, bool]:
     output = result.output.strip() or (
         "请核对商品和金额，再点击「确认下单」。"
         if result.order_preview
         else "采购需求已记录。你可以继续补充条件或查询商品。"
     )
-    reply = ChatMessage(
-        role="assistant",
-        content=output,
-        order_preview=result.order_preview,
-        shopping_activity=result.shopping_activity,
+    safe_reply = None if output == chat.reviewed_question else await chat.guard.check("output", output)
+    reply = (
+        ChatMessage(role="assistant", content=safe_reply)
+        if safe_reply
+        else ChatMessage(
+            role="assistant",
+            content=output,
+            order_preview=result.order_preview,
+            shopping_activity=result.shopping_activity,
+        )
     )
     await run_in_threadpool(
         chat.repository.save_messages,
         chat.turn.conversation_id,
         chat.turn.position + 1,
         [reply],
-        chat.plan,
+        # A recommendation's free text also lives in Plan.result and the recommend step.
+        chat.plan if safe_reply is None else None,
     )
-    return chat_response(chat.turn, reply)
+    return chat_response(chat.turn, reply), safe_reply is None
 
 
-@api_router.post("/chat", response_model=ChatResponse, tags=["agent"])
+async def replay_reply(chat: PreparedChat) -> ChatResponse:
+    assert chat.replay is not None
+    if reply := await chat.guard.check("output", chat.replay.content):
+        return ChatResponse(output=reply)
+    return chat_response(chat.turn, chat.replay)
+
+
+@api_router.post("/chat", tags=["agent"])
 async def chat(request: ChatRequest) -> ChatResponse:
     with chat_errors():
         prepared = await prepare_chat(request)
+        if isinstance(prepared, ChatResponse):
+            return prepared
         if prepared.replay:
-            return chat_response(prepared.turn, prepared.replay)
+            return await replay_reply(prepared)
         if prepared.plan:
-            async for event in recommendation_events(prepared):
-                if isinstance(event, AgentReply):
-                    return await save_reply(prepared, event)
+            async with aclosing(recommendation_events(prepared)) as events:
+                async for event in events:
+                    if isinstance(event, AgentReply):
+                        return (await save_reply(prepared, event))[0]
             raise RuntimeError("Recommendation did not produce a reply")
         output = await run_agent(prepared.request, settings, prepared.turn.purchase_spec)
-        return await save_reply(prepared, output)
+        return (await save_reply(prepared, output))[0]
 
 
 def sse_event(event: str, data: dict[str, object]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def plan_event(plan: RecommendationPlan) -> str:
+    return sse_event("plan", {"plan": plan.model_dump(mode="json", exclude={"follow_up"})})
 
 
 async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep | AgentReply]:
@@ -544,9 +612,16 @@ async def recommendation_events(chat: PreparedChat) -> AsyncIterator[AgentStep |
     )
 
 
-async def chat_events(chat: PreparedChat) -> AsyncIterator[str]:
+async def chat_events(chat: PreparedChat | ChatResponse) -> AsyncIterator[str]:
+    if isinstance(chat, ChatResponse):
+        yield sse_event("notice", chat.model_dump())
+        return
     try:
         with chat_errors():
+            replay = await replay_reply(chat) if chat.replay else None
+            if replay is not None and replay.conversation_id is None:
+                yield sse_event("notice", replay.model_dump())
+                return
             yield sse_event(
                 "spec",
                 {
@@ -555,12 +630,11 @@ async def chat_events(chat: PreparedChat) -> AsyncIterator[str]:
                     "purchase_spec": chat.turn.purchase_spec.model_dump(mode="json"),
                 },
             )
-            if chat.plan:
-                yield sse_event("plan", {"plan": chat.plan.model_dump(mode="json")})
-            if chat.replay:
-                yield sse_event(
-                    "done", chat_response(chat.turn, chat.replay).model_dump(mode="json")
-                )
+            plan_waits_for_user = chat.plan is not None and chat.plan.status == "waiting_for_user"
+            if chat.plan and (not plan_waits_for_user or chat.reviewed_question or replay):
+                yield plan_event(chat.plan)
+            if replay is not None:
+                yield sse_event("done", replay.model_dump(mode="json"))
                 return
             events = (
                 recommendation_events(chat)
@@ -569,21 +643,22 @@ async def chat_events(chat: PreparedChat) -> AsyncIterator[str]:
             )
             async with aclosing(events):
                 async for event in events:
-                    if isinstance(event, TextDelta):
-                        yield sse_event("delta", {"text": event.text, "replace": event.replace})
-                    elif isinstance(event, AgentStep):
+                    if isinstance(event, AgentStep):
                         if chat.plan and event.name == "recommend":
-                            yield sse_event("plan", {"plan": chat.plan.model_dump(mode="json")})
+                            yield plan_event(chat.plan)
                         yield sse_event("step", {"name": event.name})
                     else:
-                        reply = await save_reply(chat, event)
-                        if chat.plan and chat.plan.status == "completed":
-                            yield sse_event("plan", {"plan": chat.plan.model_dump(mode="json")})
+                        reply, passed = await save_reply(chat, event)
+                        if passed and chat.plan and (
+                            chat.plan.status == "completed"
+                            or (plan_waits_for_user and not chat.reviewed_question)
+                        ):
+                            yield plan_event(chat.plan)
                         yield sse_event("done", reply.model_dump(mode="json"))
     except HTTPException as exc:
         yield sse_event("error", {"detail": exc.detail, "status": exc.status_code})
-    except Exception:
-        logger.exception("Shopping agent stream failed")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Shopping agent stream failed: %s", type(exc).__name__)
         yield sse_event("error", {"detail": "导购回复中断，请重试。", "status": 500})
 
 

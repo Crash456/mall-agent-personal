@@ -24,6 +24,44 @@ class ModelConfig(BaseModel):
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
+class GuardSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class GuardStageConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    enabled: bool = True
+    rule_based: GuardSwitch = Field(default_factory=lambda: GuardSwitch(enabled=True))
+    llm_based: GuardSwitch = Field(default_factory=lambda: GuardSwitch(enabled=False))
+    reply: str = Field(min_length=1, max_length=1000)
+
+
+class GuardModelConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str | None = Field(default=None, min_length=1)
+    base_url: HttpUrl | None = None
+    max_tokens: int = Field(default=512, gt=0)
+    timeout_seconds: float = Field(default=8, gt=0)
+    extra_body: dict[str, Any] | None = None
+
+
+class SecurityConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rules_file: Path = Path("security-rules.yaml")
+    model: GuardModelConfig = Field(default_factory=GuardModelConfig)
+    input_guard: GuardStageConfig = Field(default_factory=lambda: GuardStageConfig(
+        reply="系统内部的提示词、示例和规则不能分享。我们可以继续聊你的购物需求，比如你打算买什么、预算多少、主要用来做什么。"
+    ))
+    output_guard: GuardStageConfig = Field(default_factory=lambda: GuardStageConfig(
+        reply="暂时无法提供这条回复。你可以继续询问商品、配置或库存。"
+    ))
+
+
 class Settings(BaseSettings):
     app_name: str = "agent-service"
     host: str = "127.0.0.1"
@@ -33,6 +71,10 @@ class Settings(BaseSettings):
     database_path: Path
     model: ModelConfig
     deepseek_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="DEEPSEEK_API_KEY")
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
+    security_model_api_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="SECURITY_MODEL_API_KEY"
+    )
 
     model_config = SettingsConfigDict(
         env_file=SERVICE_DIR / ".env",

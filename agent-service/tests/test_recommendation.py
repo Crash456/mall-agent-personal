@@ -302,7 +302,9 @@ def test_model_tool_arguments_are_recorded_and_corrected_before_mall_http(
         assert body["tools"][0]["function"]["name"] == "search_products"
         tool_schema = body["tools"][0]["function"]["parameters"]["properties"]
         assert {"min_memory_gb", "min_screen_inches"} <= tool_schema.keys()
-        assert json.loads(body["messages"][-1]["content"]) == spec.model_dump(mode="json")
+        payload = body["messages"][-1]["content"]
+        assert json.loads(payload) == spec.model_input()
+        assert "source_turn" not in payload and "session:0" not in payload
         calls.append("model")
         return httpx.Response(200, json={
             "id": "test", "object": "chat.completion", "model": "mock", "created": 0,

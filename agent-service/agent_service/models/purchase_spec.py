@@ -179,6 +179,20 @@ class PurchaseSpec(SpecModel):
     warranty: Fact[ShortText] | None = None
     urgency: Fact[ShortText] | None = None
 
+    def model_input(self, *, exclude_none: bool = False) -> dict:
+        """Keep persistence identifiers out of prompts while preserving procurement facts."""
+        def remove_source_turn(data):
+            if isinstance(data, dict):
+                fields = ("source_turn", "origin", "constraint", "value")
+                omit = {"source_turn"} if all(key in data for key in fields) else set()
+                return {key: remove_source_turn(value) for key, value in data.items()
+                        if key not in omit}
+            if isinstance(data, list):
+                return [remove_source_turn(value) for value in data]
+            return data
+
+        return remove_source_turn(self.model_dump(mode="json", exclude_none=exclude_none))
+
     def required_product_condition(self) -> str | None:
         if self.condition and self.condition.constraint == "hard":
             return PRODUCT_CONDITIONS.get(self.condition.value)

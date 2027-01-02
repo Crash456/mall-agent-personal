@@ -8,6 +8,7 @@ from openai import AsyncOpenAI, InternalServerError
 from pydantic import ValidationError
 
 from agent_service.core.config import SERVICE_DIR, ModelConfig, Settings
+from agent_service.core.prompts import business_prompt
 from agent_service.models.catalog import CatalogCategory
 from agent_service.models.chat import ChatMessage
 from agent_service.models.purchase_spec import (
@@ -128,7 +129,7 @@ async def extract_spec(
             CategoryDecision,
             client,
             config,
-            CATEGORY_PROMPT_PATH.read_text(encoding="utf-8"),
+            business_prompt(CATEGORY_PROMPT_PATH),
             {
                 **conversation,
                 "previous_category": previous_name,
@@ -163,14 +164,14 @@ async def extract_spec(
             existing.id if existing else None
         )
         category_changed |= category is None and category_name != previous_name
-        baseline = previous.model_dump(mode="json", exclude_none=True)
+        baseline = previous.model_input(exclude_none=True)
         if category_changed and previous.category:
-            baseline = PurchaseSpec().model_dump(mode="json", exclude_none=True)
+            baseline = PurchaseSpec().model_input(exclude_none=True)
         raw = await extract_json(
             PurchaseSpecPatch,
             client,
             config,
-            SPEC_PROMPT_PATH.read_text(encoding="utf-8"),
+            business_prompt(SPEC_PROMPT_PATH),
             {
                 **conversation,
                 "previous_spec": baseline,
