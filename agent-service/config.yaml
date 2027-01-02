@@ -1,4 +1,6 @@
 database_path: data/conversations.sqlite3
+# 课堂演示时可开启右侧采购需求与执行过程面板。
+show_learning_panel: true
 
 model:
   name: deepseek-flash

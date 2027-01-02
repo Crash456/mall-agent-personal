@@ -140,6 +140,8 @@ npm run dev
 
 ## 两轮商品推荐 Plan 演示
 
+右侧学习面板默认隐藏。做 Plan 演示时，在 `agent-service/config.yaml` 中设置 `show_learning_panel: true`，重启 Agent 服务并刷新页面。也可在启动时通过 `AGENT_SHOW_LEARNING_PANEL=true` 临时开启。
+
 使用已有的 `DEEPSEEK_API_KEY`，在仓库根目录运行 `make dev`。固定教学数据随 mall-service 启动自动加载，定义见 [推荐演示数据](mall-service/mall_service/seed/recommendation.py)。历史订单和浏览记录按用户读取，无记录时返回空列表。
 
 1. 打开 <http://127.0.0.1:3000/chat>，点击「新对话」。输入区下方会显示「模拟用户 demo_001」。

@@ -87,6 +87,7 @@ def health_check() -> dict[str, str | bool]:
         "sdk": "openai-agents",
         "model": settings.model.name,
         "configured": bool(settings.deepseek_api_key.get_secret_value().strip()),
+        "show_learning_panel": settings.show_learning_panel,
     }
 
 

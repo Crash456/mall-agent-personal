@@ -101,6 +101,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [userId, setUserId] = useState(DEMO_USER_ID);
   const [agentHealth, setAgentHealth] = useState<AgentHealth | null>();
+  const showLearningPanel = agentHealth?.show_learning_panel === true;
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [openingId, setOpeningId] = useState(initialConversationId);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -168,6 +169,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
   }, [historyRevision]);
 
   useEffect(() => {
+    if (!showLearningPanel) return;
     const controller = new AbortController();
     setTasksError("");
     fetchChatJson<PurchaseTask[]>("/purchase-tasks", "无法加载采购任务。", {
@@ -178,11 +180,11 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
       if (!controller.signal.aborted) setTasksError("无法加载采购任务。");
     });
     return () => controller.abort();
-  }, [historyRevision]);
+  }, [historyRevision, showLearningPanel]);
 
   useEffect(() => {
     setTaskDetailError("");
-    if (!taskId) return;
+    if (!showLearningPanel || !taskId) return;
     const controller = new AbortController();
     fetchChatJson<PurchaseTaskDetail>(
       "/purchase-tasks/" + encodeURIComponent(taskId),
@@ -194,7 +196,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
       if (!controller.signal.aborted) setTaskDetailError("无法读取采购需求。");
     });
     return () => controller.abort();
-  }, [taskId, historyRevision]);
+  }, [taskId, historyRevision, showLearningPanel]);
 
   const busy = Boolean(pending || openingId);
 
@@ -397,8 +399,11 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         </div>
       </header>
 
-      <nav aria-label="导购台视图" className="grid shrink-0 grid-cols-3 gap-1 border-b px-3 py-2 lg:hidden">
-        {panes.map(({ key, icon: Icon, label }) => (
+      <nav aria-label="导购台视图" className={cn(
+        "grid shrink-0 gap-1 border-b px-3 py-2 lg:hidden",
+        showLearningPanel ? "grid-cols-3" : "grid-cols-2",
+      )}>
+        {panes.filter(({ key }) => showLearningPanel || key !== "results").map(({ key, icon: Icon, label }) => (
           <Button
             key={key}
             type="button"
@@ -413,7 +418,12 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
         ))}
       </nav>
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[13.5rem_minmax(0,1fr)_18.75rem] xl:grid-cols-[16rem_minmax(0,1fr)_23rem] 2xl:grid-cols-[18rem_minmax(0,1fr)_27rem]">
+      <main className={cn(
+        "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)]",
+        showLearningPanel
+          ? "lg:grid-cols-[13.5rem_minmax(0,1fr)_18.75rem] xl:grid-cols-[16rem_minmax(0,1fr)_23rem] 2xl:grid-cols-[18rem_minmax(0,1fr)_27rem]"
+          : "lg:grid-cols-[13.5rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)] 2xl:grid-cols-[18rem_minmax(0,1fr)]",
+      )}>
         <aside
           id="chat-history"
           aria-labelledby="chat-history-heading"
@@ -668,7 +678,7 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
               </Button>
             </div>
             <p className="mt-2 text-center text-[11px] text-[var(--muted-foreground)]">模拟用户 {userId}
-              {conversationId && (
+              {showLearningPanel && conversationId && (
                 <a
                   href={`/api/agent/conversations/${encodeURIComponent(conversationId)}`}
                   className="ml-2 underline underline-offset-2"
@@ -681,54 +691,56 @@ export function ShoppingChat({ initialConversationId }: { initialConversationId:
             </p>
           </form>
         </section>
-        <ShoppingResults
-          activity={latestShoppingMessage?.shopping_activity}
-          preview={latestShoppingMessage?.order_preview}
-          agentHealth={agentHealth}
-          userId={userId}
-          busy={busy}
-          visible={pane === "results"}
-          onPrompt={usePrompt}
-          preferredBudget={getPreferredBudget(snapshot)}
-          recommendationTrace={plan && (
-            <RecommendationTracePanel
-              key={plan.plan_id}
-              plan={plan}
-              turnSpecs={Object.fromEntries(messages.flatMap(({ turn_id, purchase_spec }) =>
-                turn_id && purchase_spec ? [[turn_id, purchase_spec]] : []
-              ))}
-            />
-          )}
-          recommendationPlan={plan && (
-            <RecommendationPlanPanel
-              plan={plan}
-              activeStep={streamedSteps.at(-1)}
-            />
-          )}
-          purchaseSpec={
-            <>
-              <PurchaseSpecPanel
-                key={`${taskId ?? ""}:${snapshot?.version ?? ""}`}
-                snapshot={snapshot}
-                tasks={tasks}
-                task={taskDetail?.id === taskId ? taskDetail : undefined}
-                selection={taskSelection}
-                busy={busy}
-                onSelect={(id) => {
-                  setTaskSelection(id);
-                  lastAttempt.current = null;
-                }}
-                onRestore={(id, version) => {
-                  focusComposer();
-                  void submitMessage(`请恢复采购需求第 ${version} 版。`, { taskId: id, version });
-                }}
+        {showLearningPanel && (
+          <ShoppingResults
+            activity={latestShoppingMessage?.shopping_activity}
+            preview={latestShoppingMessage?.order_preview}
+            agentHealth={agentHealth}
+            userId={userId}
+            busy={busy}
+            visible={pane === "results"}
+            onPrompt={usePrompt}
+            preferredBudget={getPreferredBudget(snapshot)}
+            recommendationTrace={plan && (
+              <RecommendationTracePanel
+                key={plan.plan_id}
+                plan={plan}
+                turnSpecs={Object.fromEntries(messages.flatMap(({ turn_id, purchase_spec }) =>
+                  turn_id && purchase_spec ? [[turn_id, purchase_spec]] : []
+                ))}
               />
-              {(tasksError || taskDetailError) && (
-                <p role="status" className="text-xs text-[var(--warning)]">{tasksError || taskDetailError}</p>
-              )}
-            </>
-          }
-        />
+            )}
+            recommendationPlan={plan && (
+              <RecommendationPlanPanel
+                plan={plan}
+                activeStep={streamedSteps.at(-1)}
+              />
+            )}
+            purchaseSpec={
+              <>
+                <PurchaseSpecPanel
+                  key={`${taskId ?? ""}:${snapshot?.version ?? ""}`}
+                  snapshot={snapshot}
+                  tasks={tasks}
+                  task={taskDetail?.id === taskId ? taskDetail : undefined}
+                  selection={taskSelection}
+                  busy={busy}
+                  onSelect={(id) => {
+                    setTaskSelection(id);
+                    lastAttempt.current = null;
+                  }}
+                  onRestore={(id, version) => {
+                    focusComposer();
+                    void submitMessage(`请恢复采购需求第 ${version} 版。`, { taskId: id, version });
+                  }}
+                />
+                {(tasksError || taskDetailError) && (
+                  <p role="status" className="text-xs text-[var(--warning)]">{tasksError || taskDetailError}</p>
+                )}
+              </>
+            }
+          />
+        )}
       </main>
     </div>
   );

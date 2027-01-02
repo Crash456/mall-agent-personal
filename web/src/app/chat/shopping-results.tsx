@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { chatStepLabels, type ShoppingActivity } from "./chat-stream";
 import { isWithinPreferredBudget, type PreferredBudget } from "./purchase-spec";
 
-export type AgentHealth = { model: string; configured: boolean };
+export type AgentHealth = { model: string; configured: boolean; show_learning_panel: boolean };
 
 function ProductCards({ products, busy, onPrompt, outsideBudget }: {
   products: ShoppingActivity["products"];
